@@ -24,9 +24,14 @@ from app.models import (
     Actor,
     ActorRole,
     ActorType,
+    Comment,
+    ReworkOriginStage,
     StatusTransition,
     Task,
+    TaskPriority,
     TaskStatus,
+    TaskType,
+    WorkflowConfig,
 )
 from app.services.transition_service import TransitionService
 
@@ -46,9 +51,12 @@ async def db_session() -> AsyncGenerator[AsyncSession]:
 
 
 async def _seed_task(
-    db: AsyncSession, *, status: TaskStatus = TaskStatus.TRIAGEM
+    db: AsyncSession,
+    *,
+    status: TaskStatus = TaskStatus.TRIAGEM,
+    task_key: str = "FAC-1",
 ) -> Task:
-    task = Task(task_key="FAC-1", title="Some task", status=status)
+    task = Task(task_key=task_key, title="Some task", status=status)
     db.add(task)
     await db.commit()
     await db.refresh(task)
@@ -205,3 +213,264 @@ class TestTransition:
         assert transition.actor_id == actor.id
         assert transition.reason == "Falhou no teste de regressão"
         assert isinstance(transition.id, uuid.UUID)
+
+
+@pytest.mark.unit
+class TestReworkAutomations:
+    """Ticket 03: automation side-effects of Review Humano/QA → Rework."""
+
+    @pytest.mark.parametrize(
+        ("origin_status", "expected_origin_stage"),
+        [
+            (TaskStatus.REVIEW_HUMANO, ReworkOriginStage.REVIEW_HUMANO),
+            (TaskStatus.QA, ReworkOriginStage.QA),
+        ],
+    )
+    async def test_derives_rework_origin_stage_and_increments_return_count(
+        self,
+        db_session: AsyncSession,
+        origin_status: TaskStatus,
+        expected_origin_stage: ReworkOriginStage,
+    ) -> None:
+        """Rejecting sets `rework_origin_stage` from the *previous* status."""
+        task = await _seed_task(db_session, status=origin_status)
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.REWORK, actor.id
+        )
+
+        assert updated.rework_origin_stage == expected_origin_stage
+        assert updated.return_count == 1
+        assert updated.type == TaskType.REWORK
+
+    async def test_return_count_accumulates_across_multiple_reworks(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A task reworked twice ends up with `return_count == 2`."""
+        task = await _seed_task(db_session, status=TaskStatus.REVIEW_HUMANO)
+        actor = await _seed_actor(db_session)
+
+        await TransitionService.transition(
+            db_session, task, TaskStatus.REWORK, actor.id
+        )
+        # Simulate the corrected rework re-entering and failing again.
+        task.status = TaskStatus.QA
+        await db_session.commit()
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.REWORK, actor.id
+        )
+
+        assert updated.return_count == 2
+
+    @pytest.mark.parametrize(
+        ("starting_priority", "expected_priority"),
+        [
+            (TaskPriority.LOW, TaskPriority.NORMAL),
+            (TaskPriority.NORMAL, TaskPriority.HIGH),
+            (TaskPriority.HIGH, TaskPriority.URGENT),
+            (TaskPriority.URGENT, TaskPriority.URGENT),
+        ],
+    )
+    async def test_priority_escalates_one_step_capped_at_urgent(
+        self,
+        db_session: AsyncSession,
+        starting_priority: TaskPriority,
+        expected_priority: TaskPriority,
+    ) -> None:
+        """Priority escalates by one step per rework, never past URGENT."""
+        task = await _seed_task(db_session, status=TaskStatus.QA)
+        task.priority = starting_priority
+        await db_session.commit()
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.REWORK, actor.id
+        )
+
+        assert updated.priority == expected_priority
+
+    async def test_reason_is_written_to_last_return_reason_and_a_comment(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The optional reason is one input, written to two places."""
+        task = await _seed_task(db_session, status=TaskStatus.REVIEW_HUMANO)
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session,
+            task,
+            TaskStatus.REWORK,
+            actor.id,
+            reason="Não tratou o caso de borda",
+        )
+
+        assert updated.last_return_reason == "Não tratou o caso de borda"
+        transition_result = await db_session.execute(
+            select(StatusTransition).where(StatusTransition.task_id == task.id)
+        )
+        transition = transition_result.scalar_one()
+        comment_result = await db_session.execute(
+            select(Comment).where(Comment.task_id == task.id)
+        )
+        comment = comment_result.scalar_one()
+        assert comment.body == "Não tratou o caso de borda"
+        assert comment.author_id == actor.id
+        assert comment.transition_id == transition.id
+
+    async def test_no_reason_means_no_comment(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Rework without a reason writes no comment row."""
+        task = await _seed_task(db_session, status=TaskStatus.QA)
+        actor = await _seed_actor(db_session)
+
+        await TransitionService.transition(
+            db_session, task, TaskStatus.REWORK, actor.id
+        )
+
+        result = await db_session.execute(
+            select(Comment).where(Comment.task_id == task.id)
+        )
+        assert result.scalars().all() == []
+
+    async def test_agentic_bounce_back_to_em_progresso_is_not_formal_rework(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Review Agêntico → Em Progresso never touches the rework fields."""
+        task = await _seed_task(db_session, status=TaskStatus.REVIEW_AGENTICO)
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.EM_PROGRESSO, actor.id
+        )
+
+        assert updated.return_count == 0
+        assert updated.rework_origin_stage is None
+        assert updated.priority == TaskPriority.NORMAL
+        assert updated.type == TaskType.FEATURE
+
+    async def test_em_progresso_has_no_legal_edge_back_to_its_origin_stage(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A rework-in-progress task can only leave Em Progresso via Review
+        Agêntico — the graph has no edge back to Review Humano or QA.
+        """
+        assert TransitionService.is_valid(
+            TaskStatus.EM_PROGRESSO, TaskStatus.REVIEW_AGENTICO
+        )
+        assert not TransitionService.is_valid(
+            TaskStatus.EM_PROGRESSO, TaskStatus.REVIEW_HUMANO
+        )
+        assert not TransitionService.is_valid(
+            TaskStatus.EM_PROGRESSO, TaskStatus.QA
+        )
+
+
+@pytest.mark.unit
+class TestWipLimitGate:
+    """Ticket 03: Backlog → Fila blocked when a gated status is at limit."""
+
+    async def _seed_workflow_config(
+        self, db: AsyncSession, status: TaskStatus, wip_limit: int | None
+    ) -> None:
+        db.add(WorkflowConfig(status=status, wip_limit=wip_limit))
+        await db.commit()
+
+    async def test_blocks_when_review_humano_is_at_its_limit(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Review Humano full (count >= limit) blocks the release."""
+        await self._seed_workflow_config(
+            db_session, TaskStatus.REVIEW_HUMANO, wip_limit=1
+        )
+        await _seed_task(
+            db_session,
+            status=TaskStatus.REVIEW_HUMANO,
+            task_key="FAC-occupying",
+        )
+        task = await _seed_task(
+            db_session, status=TaskStatus.BACKLOG, task_key="FAC-blocked"
+        )
+        actor = await _seed_actor(db_session)
+
+        with pytest.raises(InvalidTransitionException) as exc_info:
+            await TransitionService.transition(
+                db_session, task, TaskStatus.FILA, actor.id
+            )
+
+        assert "Review Humano" in exc_info.value.detail
+        assert "1/1" in exc_info.value.detail
+        assert task.status == TaskStatus.BACKLOG
+
+    async def test_blocks_when_qa_is_at_its_limit(
+        self, db_session: AsyncSession
+    ) -> None:
+        """QA full also blocks the release, independent of Review Humano."""
+        await self._seed_workflow_config(db_session, TaskStatus.QA, wip_limit=2)
+        await _seed_task(db_session, status=TaskStatus.QA, task_key="FAC-qa-1")
+        await _seed_task(db_session, status=TaskStatus.QA, task_key="FAC-qa-2")
+        task = await _seed_task(
+            db_session, status=TaskStatus.BACKLOG, task_key="FAC-blocked-qa"
+        )
+        actor = await _seed_actor(db_session)
+
+        with pytest.raises(InvalidTransitionException) as exc_info:
+            await TransitionService.transition(
+                db_session, task, TaskStatus.FILA, actor.id
+            )
+
+        assert "QA" in exc_info.value.detail
+
+    async def test_releases_normally_under_the_limit(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Below the configured limit, Backlog → Fila proceeds."""
+        await self._seed_workflow_config(
+            db_session, TaskStatus.REVIEW_HUMANO, wip_limit=5
+        )
+        task = await _seed_task(db_session, status=TaskStatus.BACKLOG)
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.FILA, actor.id
+        )
+
+        assert updated.status == TaskStatus.FILA
+
+    async def test_releases_normally_when_no_limit_is_configured(
+        self, db_session: AsyncSession
+    ) -> None:
+        """No `workflow_config` row at all (limit unset) never gates."""
+        task = await _seed_task(db_session, status=TaskStatus.BACKLOG)
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.FILA, actor.id
+        )
+
+        assert updated.status == TaskStatus.FILA
+
+    async def test_releases_normally_when_limit_column_is_null(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A `workflow_config` row present but with a NULL limit doesn't
+        gate either — matches how the ticket-03 migration seeds every
+        status.
+        """
+        await self._seed_workflow_config(
+            db_session, TaskStatus.REVIEW_HUMANO, wip_limit=None
+        )
+        await _seed_task(
+            db_session,
+            status=TaskStatus.REVIEW_HUMANO,
+            task_key="FAC-occupying-null",
+        )
+        task = await _seed_task(db_session, status=TaskStatus.BACKLOG)
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.FILA, actor.id
+        )
+
+        assert updated.status == TaskStatus.FILA

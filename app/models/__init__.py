@@ -8,6 +8,7 @@ Copyright (c) 2025 Factory. All rights reserved.
 """
 
 from .actor import Actor, ActorRole, ActorType
+from .comment import Comment
 from .status_transition import StatusTransition
 from .task import (
     TASK_STATUS_LABELS_PT,
@@ -19,11 +20,13 @@ from .task import (
     TaskStatus,
     TaskType,
 )
+from .workflow_config import WorkflowConfig
 
 __all__ = [
     "Actor",
     "ActorRole",
     "ActorType",
+    "Comment",
     "StatusTransition",
     "Task",
     "TaskStatus",
@@ -32,5 +35,6 @@ __all__ = [
     "DemandSource",
     "EstimateUnit",
     "ReworkOriginStage",
+    "WorkflowConfig",
     "TASK_STATUS_LABELS_PT",
 ]
