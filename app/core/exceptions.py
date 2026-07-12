@@ -111,6 +111,24 @@ class ForbiddenException(APIException):
         )
 
 
+class InvalidTransitionException(APIException):
+    """Exception for a status transition rejected by `TransitionService`."""
+
+    def __init__(self, detail: str):
+        """
+        Initialize invalid transition exception.
+
+        Args:
+            detail: PT-BR explanation of why the transition is illegal,
+                shown directly to the user by the client.
+        """
+        super().__init__(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=detail,
+            error_code="INVALID_TRANSITION",
+        )
+
+
 # Exception Handlers
 
 

@@ -22,7 +22,7 @@ from .core import (
     setup_logging,
     validation_exception_handler,
 )
-from .routers import auth_router, health_router
+from .routers import auth_router, health_router, task_router
 
 logger = get_logger(__name__)
 
@@ -69,6 +69,7 @@ app.add_exception_handler(Exception, general_exception_handler)
 # Include routers
 app.include_router(health_router)
 app.include_router(auth_router)
+app.include_router(task_router)
 
 
 @app.get("/")
