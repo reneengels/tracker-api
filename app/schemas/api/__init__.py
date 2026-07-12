@@ -10,7 +10,12 @@ Copyright (c) 2025 Factory. All rights reserved.
 from .auth import ActorResponse, LoginRequest, TokenResponse
 from .base import ErrorResponse, PaginatedResponse, SuccessResponse
 from .health import HealthResponse
-from .task import TaskCreateRequest, TaskResponse, TaskTransitionRequest
+from .task import (
+    ActorLite,
+    TaskCreateRequest,
+    TaskResponse,
+    TaskTransitionRequest,
+)
 
 __all__ = [
     "HealthResponse",
@@ -20,6 +25,7 @@ __all__ = [
     "LoginRequest",
     "TokenResponse",
     "ActorResponse",
+    "ActorLite",
     "TaskCreateRequest",
     "TaskTransitionRequest",
     "TaskResponse",

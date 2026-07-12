@@ -23,7 +23,7 @@ from sqlalchemy import (
     Text,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
 
@@ -170,4 +170,11 @@ class Task(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
+    )
+    collaborators: Mapped[list["Actor"]] = relationship(  # noqa: F821, UP037
+        "Actor",
+        secondary="task_actor",
+        lazy="selectin",
+        viewonly=True,
+        order_by="TaskActor.added_at",
     )
