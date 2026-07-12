@@ -10,6 +10,7 @@ Copyright (c) 2025 Factory. All rights reserved.
 from .exceptions import (
     APIException,
     ForbiddenException,
+    InvalidTransitionException,
     NotFoundException,
     UnauthorizedException,
     ValidationException,
@@ -27,6 +28,7 @@ __all__ = [
     "ValidationException",
     "UnauthorizedException",
     "ForbiddenException",
+    "InvalidTransitionException",
     "api_exception_handler",
     "validation_exception_handler",
     "general_exception_handler",
