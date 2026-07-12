@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, Generator
 
 from httpx import ASGITransport, AsyncClient
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +25,7 @@ from app.models import (
     StatusTransition,
     Task,
     TaskStatus,
+    WorkflowConfig,
 )
 
 
@@ -241,6 +242,299 @@ class TestTransitionTask:
         )
 
         assert response.status_code == 404
+
+
+async def _force_task_status(
+    db: AsyncSession, task_id: str, status: TaskStatus
+) -> None:
+    """Set a task's status directly, bypassing `TransitionService`.
+
+    Test-setup-only shortcut to reach a precondition status (e.g. Review
+    Humano/QA) without walking every legal edge in the graph.
+    """
+    await db.execute(
+        text("UPDATE task SET status = :status WHERE id = :task_id"),
+        {"status": status.value, "task_id": task_id},
+    )
+    await db.commit()
+
+
+@pytest.mark.integration
+class TestReworkAutomations:
+    """Ticket 03: Review Humano/QA → Rework side-effects."""
+
+    @pytest.mark.parametrize(
+        "origin_status", [TaskStatus.REVIEW_HUMANO, TaskStatus.QA]
+    )
+    async def test_rework_return_sets_automation_fields(
+        self,
+        client: AsyncClient,
+        real_db_session: AsyncSession,
+        origin_status: TaskStatus,
+    ) -> None:
+        """Rejecting from Review Humano or QA derives the rework fields."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Reprovado no gargalo"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        await _force_task_status(real_db_session, task_id, origin_status)
+
+        response = await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "REWORK", "reason": "Faltou tratar erro X"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["status"] == "REWORK"
+        assert data["rework_origin_stage"] == origin_status.value
+        assert data["return_count"] == 1
+        assert data["type"] == "REWORK"
+        assert data["priority"] == "HIGH"  # escalated one step from NORMAL
+        assert data["last_return_reason"] == "Faltou tratar erro X"
+
+    async def test_rework_reason_is_also_written_as_a_comment(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """The optional reason is a single input, written to two places."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Comentário automático"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        await _force_task_status(
+            real_db_session, task_id, TaskStatus.REVIEW_HUMANO
+        )
+
+        response = await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "REWORK", "reason": "Quebrou o teste E2E"},
+            headers=_auth_headers(token),
+        )
+        assert response.status_code == 200
+
+        result = await real_db_session.execute(
+            text(
+                "SELECT body, transition_id FROM comment "
+                "WHERE task_id = :task_id"
+            ),
+            {"task_id": task_id},
+        )
+        row = result.one()
+        assert row.body == "Quebrou o teste E2E"
+        # The comment's transition_id must point at this same Rework move.
+        transition_result = await real_db_session.execute(
+            text(
+                "SELECT id FROM status_transition WHERE task_id = :task_id "
+                "ORDER BY created_at DESC LIMIT 1"
+            ),
+            {"task_id": task_id},
+        )
+        latest_transition_id = str(transition_result.scalar_one())
+        assert str(row.transition_id) == latest_transition_id
+
+    async def test_rework_without_reason_leaves_no_comment(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """The comment is opt-in — no reason means no comment row."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Sem motivo"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        await _force_task_status(real_db_session, task_id, TaskStatus.QA)
+
+        await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "REWORK"},
+            headers=_auth_headers(token),
+        )
+
+        result = await real_db_session.execute(
+            text("SELECT id FROM comment WHERE task_id = :task_id"),
+            {"task_id": task_id},
+        )
+        assert result.first() is None
+
+    async def test_agentic_review_bounce_does_not_increment_return_count(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Review Agêntico → Em Progresso is a cheap loop, not formal rework."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Reprovado no review de agente"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        await _force_task_status(
+            real_db_session, task_id, TaskStatus.REVIEW_AGENTICO
+        )
+
+        response = await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "EM_PROGRESSO"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["return_count"] == 0
+        assert data["rework_origin_stage"] is None
+        assert data["priority"] == "NORMAL"
+
+    async def test_rework_in_progress_can_only_reenter_via_review_agentico(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A corrected rework task never returns direct to its origin stage."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Rework em andamento"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        await _force_task_status(
+            real_db_session, task_id, TaskStatus.REVIEW_HUMANO
+        )
+        await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "REWORK"},
+            headers=_auth_headers(token),
+        )
+        await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "EM_PROGRESSO"},
+            headers=_auth_headers(token),
+        )
+
+        # The only legal edge out of Em Progresso is Review Agêntico —
+        # never straight back to Review Humano, the origin stage.
+        blocked = await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "REVIEW_HUMANO"},
+            headers=_auth_headers(token),
+        )
+        allowed = await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "REVIEW_AGENTICO"},
+            headers=_auth_headers(token),
+        )
+
+        assert blocked.status_code == 409
+        assert allowed.status_code == 200
+        data = allowed.json()["data"]
+        assert data["status"] == "REVIEW_AGENTICO"
+        # rework_origin_stage is sticky metadata — still set for metrics.
+        assert data["rework_origin_stage"] == "REVIEW_HUMANO"
+
+
+@pytest.mark.integration
+class TestWipLimitGate:
+    """Ticket 03: Backlog → Fila blocked when Review Humano/QA are full."""
+
+    async def _release_to_backlog(
+        self, client: AsyncClient, token: str, title: str
+    ) -> str:
+        create_response = await client.post(
+            "/tasks", json={"title": title}, headers=_auth_headers(token)
+        )
+        task_id = create_response.json()["data"]["id"]
+        await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "BACKLOG"},
+            headers=_auth_headers(token),
+        )
+        return task_id
+
+    async def test_blocks_release_when_gated_status_at_limit(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Review Humano at its configured limit blocks Backlog → Fila."""
+        token = await _seed_actor_and_token(real_db_session)
+        await real_db_session.execute(
+            text(
+                "UPDATE workflow_config SET wip_limit = 1 "
+                "WHERE status = 'REVIEW_HUMANO'"
+            )
+        )
+        await real_db_session.commit()
+        occupying_task_id = await self._release_to_backlog(
+            client, token, "Ocupando o gargalo"
+        )
+        await _force_task_status(
+            real_db_session, occupying_task_id, TaskStatus.REVIEW_HUMANO
+        )
+        blocked_task_id = await self._release_to_backlog(
+            client, token, "Deveria ser bloqueada"
+        )
+
+        response = await client.post(
+            f"/tasks/{blocked_task_id}/transitions",
+            json={"to_status": "FILA"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 409
+        assert "Review Humano" in response.json()["message"]
+        assert "1/1" in response.json()["message"]
+
+    async def test_releases_normally_when_under_limit(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Below the configured limit, the release proceeds normally."""
+        token = await _seed_actor_and_token(real_db_session)
+        await real_db_session.execute(
+            text("UPDATE workflow_config SET wip_limit = 5 WHERE status = 'QA'")
+        )
+        await real_db_session.commit()
+        task_id = await self._release_to_backlog(
+            client, token, "Deveria liberar normalmente"
+        )
+
+        response = await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "FILA"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        assert response.json()["data"]["status"] == "FILA"
+
+    async def test_releases_normally_when_no_limit_configured(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """`workflow_config` seeded with NULL limits never gates by default."""
+        token = await _seed_actor_and_token(real_db_session)
+        task_id = await self._release_to_backlog(
+            client, token, "Sem limite configurado"
+        )
+
+        response = await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "FILA"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        assert response.json()["data"]["status"] == "FILA"
+
+    async def test_workflow_config_is_seeded_for_every_status(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """The migration seeds one row per status, all unconfigured."""
+        result = await real_db_session.execute(select(WorkflowConfig))
+        rows = {row.status: row.wip_limit for row in result.scalars().all()}
+        assert set(rows.keys()) == set(TaskStatus)
+        assert all(limit is None for limit in rows.values())
 
 
 @pytest.mark.integration
