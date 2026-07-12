@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from app.models import (
+    ActorType,
     DemandSource,
     EstimateUnit,
     ReworkOriginStage,
@@ -34,6 +35,21 @@ class TaskTransitionRequest(BaseModel):
 
     to_status: TaskStatus
     reason: str | None = None
+
+
+class ActorLite(BaseModel):
+    """
+    Minimal, non-sensitive projection of an `Actor` for embedding in
+    other responses (e.g. a task's collaborator avatar stack) — no
+    email or role, just enough to render an avatar with a human/agent
+    indicator (docs/tickets/board-kanban.md req.2).
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    type: ActorType
 
 
 class TaskResponse(BaseModel):
@@ -60,3 +76,4 @@ class TaskResponse(BaseModel):
     version: int
     created_at: datetime
     updated_at: datetime
+    collaborators: list[ActorLite]

@@ -615,3 +615,169 @@ class TestStatusTransitionAppendOnly:
         with pytest.raises(DBAPIError, match="append-only"):
             await real_db_session.execute(delete_stmt, {"task_id": task.id})
         await real_db_session.rollback()
+
+
+async def _seed_second_actor_and_token(db: AsyncSession) -> str:
+    actor = Actor(
+        type=ActorType.HUMAN,
+        name="Second Dev",
+        email="second-dev@factory.dev",
+        role=ActorRole.DEV,
+        active=True,
+    )
+    db.add(actor)
+    await db.commit()
+    await db.refresh(actor)
+    return create_access_token(str(actor.id), actor.role.value)
+
+
+@pytest.mark.integration
+class TestCollaborators:
+    """`POST`/`DELETE /tasks/{id}/collaborators` — human join/leave.
+
+    Contract #2 from docs/04-arquitetura-tecnica.md §5: a pure set
+    operation, independent of `version`, never touches `status`.
+    """
+
+    async def test_join_adds_the_authenticated_actor_as_a_collaborator(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Joining adds the caller to the task's collaborator list."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Pegar esta tarefa"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+
+        response = await client.post(
+            f"/tasks/{task_id}/collaborators", headers=_auth_headers(token)
+        )
+
+        assert response.status_code == 200
+        collaborators = response.json()["data"]["collaborators"]
+        assert len(collaborators) == 1
+        assert collaborators[0]["type"] == "human"
+
+    async def test_join_is_idempotent(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Joining twice leaves a single collaborator entry."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Join duas vezes"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+
+        await client.post(
+            f"/tasks/{task_id}/collaborators", headers=_auth_headers(token)
+        )
+        response = await client.post(
+            f"/tasks/{task_id}/collaborators", headers=_auth_headers(token)
+        )
+
+        assert response.status_code == 200
+        assert len(response.json()["data"]["collaborators"]) == 1
+
+    async def test_join_does_not_change_status_or_require_version(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Joining leaves `status` and `version` exactly as they were."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Status intacto"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        original_status = create_response.json()["data"]["status"]
+        original_version = create_response.json()["data"]["version"]
+
+        response = await client.post(
+            f"/tasks/{task_id}/collaborators", headers=_auth_headers(token)
+        )
+
+        data = response.json()["data"]
+        assert data["status"] == original_status
+        assert data["version"] == original_version
+
+    async def test_multiple_actors_can_collaborate_simultaneously(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Two different actors can both join the same task."""
+        first_token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Vários colaboradores"},
+            headers=_auth_headers(first_token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        second_token = await _seed_second_actor_and_token(real_db_session)
+
+        await client.post(
+            f"/tasks/{task_id}/collaborators",
+            headers=_auth_headers(first_token),
+        )
+        response = await client.post(
+            f"/tasks/{task_id}/collaborators",
+            headers=_auth_headers(second_token),
+        )
+
+        assert response.status_code == 200
+        assert len(response.json()["data"]["collaborators"]) == 2
+
+    async def test_leave_removes_only_the_authenticated_actor(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Leaving removes only the caller, not other collaborators."""
+        first_token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Sair da tarefa"},
+            headers=_auth_headers(first_token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        second_token = await _seed_second_actor_and_token(real_db_session)
+        await client.post(
+            f"/tasks/{task_id}/collaborators",
+            headers=_auth_headers(first_token),
+        )
+        await client.post(
+            f"/tasks/{task_id}/collaborators",
+            headers=_auth_headers(second_token),
+        )
+
+        response = await client.request(
+            "DELETE",
+            f"/tasks/{task_id}/collaborators",
+            headers=_auth_headers(first_token),
+        )
+
+        assert response.status_code == 200
+        remaining = response.json()["data"]["collaborators"]
+        assert len(remaining) == 1
+        assert remaining[0]["name"] == "Second Dev"
+
+    async def test_leave_is_idempotent_when_not_a_collaborator(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Leaving when never a collaborator is a no-op, not an error."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Nunca entrou"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+
+        response = await client.request(
+            "DELETE",
+            f"/tasks/{task_id}/collaborators",
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        assert response.json()["data"]["collaborators"] == []

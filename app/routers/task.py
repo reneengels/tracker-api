@@ -19,6 +19,7 @@ from app.schemas.api import (
     TaskResponse,
     TaskTransitionRequest,
 )
+from app.services.collaborator_service import join_task, leave_task
 from app.services.task_service import create_task, get_task_or_404, list_tasks
 from app.services.transition_service import TransitionService
 
@@ -109,5 +110,69 @@ async def transition_task_endpoint(
     )
     return SuccessResponse(
         message="Task transitioned",
+        data=TaskResponse.model_validate(updated),
+    )
+
+
+@router.post(
+    "/{task_id}/collaborators", response_model=SuccessResponse[TaskResponse]
+)
+async def join_task_endpoint(
+    task_id: UUID,
+    db: DbSessionDep,
+    actor: CurrentActorDep,
+) -> SuccessResponse[TaskResponse]:
+    """
+    Join the authenticated actor as a collaborator of a task.
+
+    Idempotent, independent of `Task.version`, legal in any status, and
+    never changes `Task.status` (docs/04-arquitetura-tecnica.md §5
+    contract #2 — the human join/leave path, distinct from the MCP
+    agent claim in a later ticket).
+
+    Args:
+        task_id: The task to join.
+        db: Request-scoped async database session.
+        actor: The authenticated actor joining.
+
+    Returns:
+        SuccessResponse[TaskResponse]: The task with its updated
+        collaborator list.
+    """
+    task = await get_task_or_404(db, task_id)
+    updated = await join_task(db, task, actor.id)
+    return SuccessResponse(
+        message="Joined task",
+        data=TaskResponse.model_validate(updated),
+    )
+
+
+@router.delete(
+    "/{task_id}/collaborators", response_model=SuccessResponse[TaskResponse]
+)
+async def leave_task_endpoint(
+    task_id: UUID,
+    db: DbSessionDep,
+    actor: CurrentActorDep,
+) -> SuccessResponse[TaskResponse]:
+    """
+    Remove the authenticated actor as a collaborator of a task.
+
+    Idempotent (a no-op if not currently a collaborator), independent of
+    `Task.version`, legal in any status, and never changes `Task.status`.
+
+    Args:
+        task_id: The task to leave.
+        db: Request-scoped async database session.
+        actor: The authenticated actor leaving.
+
+    Returns:
+        SuccessResponse[TaskResponse]: The task with its updated
+        collaborator list.
+    """
+    task = await get_task_or_404(db, task_id)
+    updated = await leave_task(db, task, actor.id)
+    return SuccessResponse(
+        message="Left task",
         data=TaskResponse.model_validate(updated),
     )
