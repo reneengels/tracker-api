@@ -97,7 +97,7 @@ async def list_tasks_endpoint(
 @router.get("/search", response_model=SuccessResponse[TaskSearchResponse])
 async def search_tasks_endpoint(
     db: DbSessionDep,
-    _actor: CurrentActorDep,
+    actor: CurrentActorDep,
     collaborator_id: Annotated[list[str] | None, Query()] = None,
     priority: Annotated[list[TaskPriority] | None, Query()] = None,
     type: TaskType | None = None,
@@ -105,6 +105,7 @@ async def search_tasks_endpoint(
     project_epico_label_id: UUID | None = None,
     tags: Annotated[list[str] | None, Query()] = None,
     q: str | None = None,
+    my_queue: bool = False,
     cursor: str | None = None,
     limit: int = 30,
 ) -> SuccessResponse[TaskSearchResponse]:
@@ -118,7 +119,8 @@ async def search_tasks_endpoint(
 
     Args:
         db: Request-scoped async database session.
-        _actor: Authenticated actor (session-validation gate).
+        actor: Authenticated actor — also the identity used for the
+            `my_queue` relevance filter (ticket 11).
         collaborator_id: Repeatable; actor ids OR'd together, plus the
             special value `unassigned`.
         priority: Repeatable; OR'd together.
@@ -128,6 +130,10 @@ async def search_tasks_endpoint(
             select filter distinct from `label_id`).
         tags: Repeatable; OR'd together.
         q: Free-text match against title/description/task_key.
+        my_queue: "Minhas Tarefas/Fila de Avaliação" (ticket 11) — restrict
+            to statuses compatible with the caller's role AND (caller is a
+            collaborator OR the task has none). Combines with every other
+            filter above via AND.
         cursor: Omit for the first page.
         limit: Page size, default 30.
 
@@ -147,6 +153,9 @@ async def search_tasks_endpoint(
         project_epico_label_id=project_epico_label_id,
         tags=tags,
         q=q,
+        my_queue=my_queue,
+        caller_actor_id=actor.id,
+        caller_actor_role=actor.role,
         cursor=cursor,
         limit=limit,
     )

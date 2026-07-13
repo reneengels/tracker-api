@@ -366,3 +366,177 @@ class TestSearchCursorPagination:
             headers=_auth_headers(token),
         )
         assert response.status_code >= 400
+
+
+async def _seed_role_actor_and_token(
+    db: AsyncSession, role: ActorRole, name: str
+) -> tuple[uuid.UUID, str]:
+    actor = Actor(
+        type=ActorType.HUMAN,
+        name=name,
+        email=f"{name.lower()}@factory.dev",
+        role=role,
+        active=True,
+    )
+    db.add(actor)
+    await db.commit()
+    await db.refresh(actor)
+    return actor.id, create_access_token(str(actor.id), actor.role.value)
+
+
+class TestMyQueueRelevanceFilter:
+    """
+    "Minhas Tarefas/Fila de Avaliação" (ticket 11): role-compatible status
+    AND (caller is a collaborator OR the task has none).
+    """
+
+    async def test_po_sees_triagem_assigned_and_unassigned_only(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """PO sees Triagem items it collaborates on, plus unassigned ones."""
+        po_id, po_token = await _seed_role_actor_and_token(
+            real_db_session, ActorRole.PO, "PO"
+        )
+        other_id, _ = await _seed_role_actor_and_token(
+            real_db_session, ActorRole.DEV, "Other"
+        )
+
+        assigned_to_me = await _make_task(
+            real_db_session, task_key="FAC-PO1", status=TaskStatus.TRIAGEM
+        )
+        real_db_session.add(
+            TaskActor(task_id=assigned_to_me.id, actor_id=po_id)
+        )
+        await _make_task(
+            real_db_session, task_key="FAC-PO2", status=TaskStatus.TRIAGEM
+        )
+        assigned_to_other = await _make_task(
+            real_db_session, task_key="FAC-PO3", status=TaskStatus.TRIAGEM
+        )
+        real_db_session.add(
+            TaskActor(task_id=assigned_to_other.id, actor_id=other_id)
+        )
+        # Right status, but wrong role wouldn't even see it — this task
+        # is simply the wrong status for PO, unassigned or not.
+        await _make_task(
+            real_db_session, task_key="FAC-PO4", status=TaskStatus.BACKLOG
+        )
+        await real_db_session.commit()
+
+        response = await client.get(
+            "/tasks/search",
+            params={"my_queue": "true"},
+            headers=_auth_headers(po_token),
+        )
+
+        assert response.status_code == 200
+        keys = {t["task_key"] for t in response.json()["data"]["tasks"]}
+        assert keys == {"FAC-PO1", "FAC-PO2"}
+
+    async def test_dev_sees_review_humano(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Dev sees unassigned Review Humano items, not other statuses."""
+        dev_id, dev_token = await _seed_role_actor_and_token(
+            real_db_session, ActorRole.DEV, "Dev"
+        )
+        unassigned_review = await _make_task(
+            real_db_session,
+            task_key="FAC-DEV1",
+            status=TaskStatus.REVIEW_HUMANO,
+        )
+        await _make_task(
+            real_db_session, task_key="FAC-DEV2", status=TaskStatus.QA
+        )
+        await real_db_session.commit()
+
+        response = await client.get(
+            "/tasks/search",
+            params={"my_queue": "true"},
+            headers=_auth_headers(dev_token),
+        )
+
+        keys = {t["task_key"] for t in response.json()["data"]["tasks"]}
+        assert keys == {unassigned_review.task_key}
+        assert dev_id  # sanity: fixture actually created an actor
+
+    async def test_qa_sees_qa(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """QA sees QA-status items."""
+        _, qa_token = await _seed_role_actor_and_token(
+            real_db_session, ActorRole.QA, "QA"
+        )
+        qa_task = await _make_task(
+            real_db_session, task_key="FAC-QA1", status=TaskStatus.QA
+        )
+        await _make_task(
+            real_db_session,
+            task_key="FAC-QA2",
+            status=TaskStatus.REVIEW_HUMANO,
+        )
+        await real_db_session.commit()
+
+        response = await client.get(
+            "/tasks/search",
+            params={"my_queue": "true"},
+            headers=_auth_headers(qa_token),
+        )
+
+        keys = {t["task_key"] for t in response.json()["data"]["tasks"]}
+        assert keys == {qa_task.task_key}
+
+    async def test_admin_role_has_no_compatible_statuses(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """An empty compatibility set must match nothing, not everything."""
+        _, admin_token = await _seed_role_actor_and_token(
+            real_db_session, ActorRole.ADMIN, "Admin"
+        )
+        await _make_task(
+            real_db_session, task_key="FAC-ADM1", status=TaskStatus.TRIAGEM
+        )
+        await _make_task(
+            real_db_session,
+            task_key="FAC-ADM2",
+            status=TaskStatus.REVIEW_HUMANO,
+        )
+        await real_db_session.commit()
+
+        response = await client.get(
+            "/tasks/search",
+            params={"my_queue": "true"},
+            headers=_auth_headers(admin_token),
+        )
+
+        assert response.json()["data"]["tasks"] == []
+
+    async def test_my_queue_combines_with_other_filters(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """`my_queue` still ANDs with priority like every other dimension."""
+        _, po_token = await _seed_role_actor_and_token(
+            real_db_session, ActorRole.PO, "PO2"
+        )
+        urgent = await _make_task(
+            real_db_session,
+            task_key="FAC-COMB1",
+            status=TaskStatus.TRIAGEM,
+            priority=TaskPriority.URGENT,
+        )
+        await _make_task(
+            real_db_session,
+            task_key="FAC-COMB2",
+            status=TaskStatus.TRIAGEM,
+            priority=TaskPriority.LOW,
+        )
+        await real_db_session.commit()
+
+        response = await client.get(
+            "/tasks/search",
+            params={"my_queue": "true", "priority": "URGENT"},
+            headers=_auth_headers(po_token),
+        )
+
+        keys = {t["task_key"] for t in response.json()["data"]["tasks"]}
+        assert keys == {urgent.task_key}
