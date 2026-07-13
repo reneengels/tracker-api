@@ -15,7 +15,6 @@ from sqlalchemy import (
     JSON,
     Date,
     DateTime,
-    Enum,
     ForeignKey,
     Integer,
     Numeric,
@@ -25,7 +24,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db import Base
+from app.db import Base, pg_enum
 
 
 class TaskStatus(enum.StrEnum):
@@ -118,28 +117,28 @@ class Task(Base):
     title: Mapped[str] = mapped_column(String, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[TaskStatus] = mapped_column(
-        Enum(TaskStatus, name="task_status", native_enum=True),
+        pg_enum(TaskStatus, name="task_status", native_enum=True),
         nullable=False,
         default=TaskStatus.TRIAGEM,
     )
     priority: Mapped[TaskPriority] = mapped_column(
-        Enum(TaskPriority, name="task_priority", native_enum=True),
+        pg_enum(TaskPriority, name="task_priority", native_enum=True),
         nullable=False,
         default=TaskPriority.NORMAL,
     )
     due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     estimate_value: Mapped[float | None] = mapped_column(Numeric, nullable=True)
     estimate_unit: Mapped[EstimateUnit | None] = mapped_column(
-        Enum(EstimateUnit, name="task_estimate_unit", native_enum=True),
+        pg_enum(EstimateUnit, name="task_estimate_unit", native_enum=True),
         nullable=True,
     )
     type: Mapped[TaskType] = mapped_column(
-        Enum(TaskType, name="task_type", native_enum=True),
+        pg_enum(TaskType, name="task_type", native_enum=True),
         nullable=False,
         default=TaskType.FEATURE,
     )
     rework_origin_stage: Mapped[ReworkOriginStage | None] = mapped_column(
-        Enum(
+        pg_enum(
             ReworkOriginStage, name="task_rework_origin_stage", native_enum=True
         ),
         nullable=True,
@@ -154,7 +153,7 @@ class Task(Base):
     # SQLite-backed unit tests and the real Postgres integration tests.
     tags: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     demand_source: Mapped[DemandSource] = mapped_column(
-        Enum(DemandSource, name="task_demand_source", native_enum=True),
+        pg_enum(DemandSource, name="task_demand_source", native_enum=True),
         nullable=False,
         default=DemandSource.PO,
     )

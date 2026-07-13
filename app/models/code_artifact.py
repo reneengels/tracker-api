@@ -11,10 +11,10 @@ from datetime import datetime
 import enum
 import uuid
 
-from sqlalchemy import DateTime, Enum, ForeignKey, String, func
+from sqlalchemy import DateTime, ForeignKey, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db import Base
+from app.db import Base, pg_enum
 
 
 class CodeArtifactKind(enum.StrEnum):
@@ -41,7 +41,7 @@ class CodeArtifact(Base):
         ForeignKey("task.id"), nullable=False, index=True
     )
     kind: Mapped[CodeArtifactKind] = mapped_column(
-        Enum(CodeArtifactKind, name="code_artifact_kind", native_enum=True),
+        pg_enum(CodeArtifactKind, name="code_artifact_kind", native_enum=True),
         nullable=False,
     )
     url: Mapped[str] = mapped_column(String, nullable=False)

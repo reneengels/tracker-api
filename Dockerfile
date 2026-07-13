@@ -26,6 +26,7 @@ COPY --from=builder /code/.venv /code/.venv
 # Copy application code
 COPY ./app ./app
 COPY ./main.py ./
+COPY ./mcp_main.py ./
 
 # Set default environment variables
 ENV HOST=0.0.0.0

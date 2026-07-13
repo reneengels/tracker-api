@@ -7,6 +7,7 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
+from .enum_column import pg_enum
 from .session import (
     Base,
     DbSessionDep,
@@ -21,4 +22,5 @@ __all__ = [
     "async_session_factory",
     "engine",
     "get_db_session",
+    "pg_enum",
 ]
