@@ -58,6 +58,8 @@ class TaskUpdateRequest(BaseModel):
     leaves it unchanged, it is not reset to `None`.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     version: int
     title: str | None = None
     description: str | None = None
