@@ -159,6 +159,41 @@ class TaskAlreadyClaimedException(APIException):
         )
 
 
+class AgentGateForbiddenException(APIException):
+    """
+    Exception for an `ai_agent` actor attempting a transition inside the
+    human verification gate (ticket 09 — barreira dupla, redundância 2).
+
+    Raised whenever the task's current status is `REVIEW_HUMANO` or `QA`
+    and the acting actor is an `ai_agent` — regardless of the requested
+    destination (approve or reject) and regardless of the calling
+    token's scope. Only humans decide what happens at these two stages;
+    agents may transition a task INTO `REVIEW_HUMANO` (from
+    `REVIEW_AGENTICO`) and act on tasks that land back on them
+    (`EM_PROGRESSO`, `REWORK`), just never act as the human evaluator.
+    """
+
+    def __init__(
+        self,
+        detail: str = (
+            "Agentes de IA não podem executar transições em Review "
+            "Humano ou QA — esses gates são exclusivos de humanos."
+        ),
+    ):
+        """
+        Initialize agent-gate-forbidden exception.
+
+        Args:
+            detail: PT-BR explanation, safe to surface directly to the
+                calling agent.
+        """
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            error_code="AGENT_GATE_FORBIDDEN",
+        )
+
+
 class OptimisticLockException(APIException):
     """Exception for a scalar field edit rejected by a stale `Task.version`."""
 

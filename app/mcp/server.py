@@ -14,14 +14,25 @@ from sqlalchemy import case, select
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 
-from app.core import InvalidTransitionException, TaskAlreadyClaimedException
+from app.core import (
+    AgentGateForbiddenException,
+    InvalidTransitionException,
+    TaskAlreadyClaimedException,
+)
 from app.db import async_session_factory
 from app.mcp.auth import AgentTokenAuthMiddleware
-from app.models import CodeArtifactKind, Task, TaskPriority, TaskStatus
+from app.models import (
+    CodeArtifactKind,
+    DemandSource,
+    Task,
+    TaskActor,
+    TaskPriority,
+    TaskStatus,
+)
 from app.schemas.api.task import TaskDetailResponse
 from app.services.code_artifact_service import create_code_artifact
 from app.services.comment_service import create_comment
-from app.services.task_service import get_task_or_404
+from app.services.task_service import create_task, get_task_or_404
 from app.services.transition_service import TransitionService
 
 mcp = FastMCP(name="tracker-mcp")
@@ -226,9 +237,10 @@ async def move_status(
     identity calls it, for any status the flow graph allows from the
     task's current one.
 
-    Not enforced here: preventing an agent from approving its own gate
-    within the human verification chain — that barrier is ticket 09's
-    job (barreira dupla), deliberately out of scope for this ticket.
+    An `ai_agent` actor calling this from `REVIEW_HUMANO` or `QA` — the
+    human verification gates — is rejected regardless of `to_status` or
+    this token's scope (ticket 09, barreira dupla — see
+    `TransitionService.transition`'s `AgentGateForbiddenException`).
 
     Args:
         task_id: UUID of the task to move.
@@ -244,6 +256,8 @@ async def move_status(
         ForbiddenToolError: If the token's scope doesn't permit this tool.
         InvalidTransitionException: If `to_status` isn't a legal move
             from the task's current status.
+        AgentGateForbiddenException: If the calling agent tries to act
+            from `REVIEW_HUMANO`/`QA` — those gates are human-only.
     """
     actor_id = _authorize(ctx, "move_status")
     async with async_session_factory() as db:
@@ -258,6 +272,76 @@ async def move_status(
         }
 
 
+@mcp.tool()
+async def create_task_as_po(ctx: Context, title: str, description: str) -> dict:
+    """
+    Create a task in the Agente PO persona (ticket 09 —
+    docs/03-colaboracao-agentes-mcp.md §4 "Criar tarefa (Agente PO)").
+
+    Same minimal validation as the human REST path (title + description)
+    — lands in `TRIAGEM` with `demand_source=AGENTE_PO`, never skipping
+    straight to `Backlog`; it still needs human validation in Triagem
+    like any other task (docs/02-workflow-scrumban.md §3).
+
+    Args:
+        title: Task title.
+        description: Task description (markdown).
+
+    Returns:
+        dict: The created task's `id`, `task_key`, `status`,
+        `demand_source`.
+    """
+    _authorize(ctx, "create_task_as_po")
+    async with async_session_factory() as db:
+        task = await create_task(
+            db, title, description, demand_source=DemandSource.AGENTE_PO
+        )
+        return {
+            "id": str(task.id),
+            "task_key": task.task_key,
+            "status": task.status.value,
+            "demand_source": task.demand_source.value,
+        }
+
+
+@mcp.tool()
+async def list_my_tasks(ctx: Context) -> list[dict]:
+    """
+    List tasks the calling agent collaborates on (ticket 09 — "detecção
+    de mudanças"), so it can notice on its next poll that a human
+    advanced or reproved its work.
+
+    A task back in `REWORK` (with `last_return_reason` populated) means
+    reproved; anything past where the agent left it (e.g. now in
+    `REVIEW_HUMANO`, `QA`, `PRONTO`) means it advanced.
+
+    Returns:
+        list[dict]: Each task's `id`, `task_key`, `title`, `status`,
+        `return_count`, `last_return_reason`, `updated_at` — ordered by
+        most recently updated first.
+    """
+    actor_id = _authorize(ctx, "list_my_tasks")
+    async with async_session_factory() as db:
+        result = await db.execute(
+            select(Task)
+            .join(TaskActor, TaskActor.task_id == Task.id)
+            .where(TaskActor.actor_id == actor_id)
+            .order_by(Task.updated_at.desc())
+        )
+        return [
+            {
+                "id": str(task.id),
+                "task_key": task.task_key,
+                "title": task.title,
+                "status": task.status.value,
+                "return_count": task.return_count,
+                "last_return_reason": task.last_return_reason,
+                "updated_at": task.updated_at.isoformat(),
+            }
+            for task in result.scalars().all()
+        ]
+
+
 # Raising any of these inside a tool is already caught by FastMCP's own
 # tool-call dispatch and turned into an `isError=True` result — no extra
 # handler needed. This alias just documents that these are expected/
@@ -266,6 +350,7 @@ _EXPECTED_TOOL_ERRORS = (
     TaskAlreadyClaimedException,
     ForbiddenToolError,
     InvalidTransitionException,
+    AgentGateForbiddenException,
 )
 
 
