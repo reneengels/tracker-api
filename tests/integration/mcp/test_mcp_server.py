@@ -135,7 +135,7 @@ async def _seed_agent(
     )
     db.add(actor)
     await db.commit()
-    token = await create_agent_token(db, actor.id, scope)
+    token, _ = await create_agent_token(db, actor.id, scope)
     return actor.id, token
 
 

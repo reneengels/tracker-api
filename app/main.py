@@ -22,7 +22,13 @@ from .core import (
     setup_logging,
     validation_exception_handler,
 )
-from .routers import auth_router, health_router, task_router, ws_router
+from .routers import (
+    admin_router,
+    auth_router,
+    health_router,
+    task_router,
+    ws_router,
+)
 from .services.event_bus import InMemoryEventBus, PostgresEventBus
 
 logger = get_logger(__name__)
@@ -102,6 +108,7 @@ app.add_exception_handler(Exception, general_exception_handler)
 app.include_router(health_router)
 app.include_router(auth_router)
 app.include_router(task_router)
+app.include_router(admin_router)
 app.include_router(ws_router)
 
 

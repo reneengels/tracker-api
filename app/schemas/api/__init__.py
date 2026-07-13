@@ -7,6 +7,18 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
+from .admin import (
+    AgentTokenCreateRequest,
+    AgentTokenCreateResponse,
+    AgentTokenResponse,
+    LabelCreateRequest,
+    LabelUpdateRequest,
+    UserCreateRequest,
+    UserResponse,
+    UserUpdateRequest,
+    WorkflowConfigResponse,
+    WorkflowConfigUpdateRequest,
+)
 from .auth import ActorResponse, LoginRequest, TokenResponse
 from .base import ErrorResponse, PaginatedResponse, SuccessResponse
 from .health import HealthResponse
@@ -37,10 +49,15 @@ __all__ = [
     "TokenResponse",
     "ActorResponse",
     "ActorLite",
+    "AgentTokenCreateRequest",
+    "AgentTokenCreateResponse",
+    "AgentTokenResponse",
     "CodeArtifactResponse",
     "CommentCreateRequest",
     "CommentResponse",
+    "LabelCreateRequest",
     "LabelLite",
+    "LabelUpdateRequest",
     "NextStatusResponse",
     "StatusTransitionResponse",
     "TaskCreateRequest",
@@ -51,4 +68,9 @@ __all__ = [
     "TaskTransitionRequest",
     "TaskResponse",
     "TaskUpdateRequest",
+    "UserCreateRequest",
+    "UserResponse",
+    "UserUpdateRequest",
+    "WorkflowConfigResponse",
+    "WorkflowConfigUpdateRequest",
 ]
