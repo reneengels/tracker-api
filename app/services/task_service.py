@@ -31,11 +31,13 @@ from app.core import (
     ValidationException,
 )
 from app.models import (
+    ActorRole,
     DemandSource,
     Task,
     TaskActor,
     TaskLabel,
     TaskPriority,
+    TaskStatus,
     TaskType,
 )
 
@@ -72,6 +74,20 @@ _PRIORITY_ORDER = case(
     (Task.priority == TaskPriority.LOW, 3),
     else_=4,
 )
+
+# Which statuses a role is expected to act on (ticket 11 — "Minhas
+# Tarefas/Fila de Avaliação"). Hardcoded, like the suggested-next-status
+# table elsewhere in this file — no ticket asks for this to be
+# admin-configurable. Admin/AI_Agent have no compatible statuses here;
+# this screen is human-only (reached via the JWT session, never an
+# agent token), and Admin's job is configuration, not triage/review.
+ROLE_COMPATIBLE_STATUSES: dict[ActorRole, tuple[TaskStatus, ...]] = {
+    ActorRole.PO: (TaskStatus.TRIAGEM,),
+    ActorRole.DEV: (TaskStatus.REVIEW_HUMANO,),
+    ActorRole.QA: (TaskStatus.QA,),
+    ActorRole.ADMIN: (),
+    ActorRole.AI_AGENT: (),
+}
 
 
 def _encode_cursor(priority_ordinal: int, task_id: uuid.UUID) -> str:
@@ -254,6 +270,9 @@ async def search_tasks(
     project_epico_label_id: uuid.UUID | None = None,
     tags: list[str] | None = None,
     q: str | None = None,
+    my_queue: bool = False,
+    caller_actor_id: uuid.UUID | None = None,
+    caller_actor_role: ActorRole | None = None,
     cursor: str | None = None,
     limit: int = 30,
 ) -> tuple[list[Task], str | None]:
@@ -285,6 +304,18 @@ async def search_tasks(
             together.
         q: Free-text match against `title`, `description`, `task_key`
             (case-insensitive substring).
+        my_queue: "Minhas Tarefas/Fila de Avaliação" (ticket 11) — when
+            `True`, additionally restricts to `Task.status` values
+            compatible with `caller_actor_role` (see
+            `ROLE_COMPATIBLE_STATUSES`) AND (the caller is among the
+            task's collaborators OR the task has zero collaborators).
+            Combines with every other filter dimension via AND, same as
+            the rest of this function. A role with no compatible statuses
+            (Admin/AI_Agent) matches nothing, not everything.
+        caller_actor_id: The authenticated caller's actor id — required
+            when `my_queue=True`.
+        caller_actor_role: The authenticated caller's role — required
+            when `my_queue=True`.
         cursor: An opaque cursor from a previous call's `next_cursor`;
             omit for the first page.
         limit: Page size.
@@ -295,6 +326,26 @@ async def search_tasks(
         the last page.
     """
     query = select(Task).options(*_TASK_EAGER_OPTIONS)
+
+    if my_queue:
+        compatible_statuses = ROLE_COMPATIBLE_STATUSES.get(
+            caller_actor_role, ()
+        )
+        query = query.where(Task.status.in_(compatible_statuses))
+        query = query.where(
+            or_(
+                Task.id.in_(
+                    select(TaskActor.task_id).where(
+                        TaskActor.actor_id == caller_actor_id
+                    )
+                ),
+                ~exists(
+                    select(TaskActor.task_id).where(
+                        TaskActor.task_id == Task.id
+                    )
+                ),
+            )
+        )
 
     if collaborator_ids:
         real_ids = [cid for cid in collaborator_ids if cid != "unassigned"]
