@@ -67,6 +67,27 @@ _WIP_GATED_STATUSES: tuple[TaskStatus, ...] = (
     TaskStatus.QA,
 )
 
+# The single "forward/approve" edge per status, for statuses with more
+# than one legal destination — the Detalhe da Tarefa screen's quick-access
+# shortcut (ticket 05). Reject/bounce paths (Rework, Rejeitado/Cancelado,
+# the Review Agêntico "reprova" loop) are never the suggestion; they stay
+# reachable only via the free status selector. Hardcoded rather than
+# derived from "first item in the graph's set" — that would be
+# non-deterministic (sets are unordered) and semantically wrong (it could
+# just as easily suggest the reject path).
+_SUGGESTED_NEXT: dict[TaskStatus, TaskStatus | None] = {
+    TaskStatus.TRIAGEM: TaskStatus.BACKLOG,
+    TaskStatus.BACKLOG: TaskStatus.FILA,
+    TaskStatus.FILA: TaskStatus.EM_PROGRESSO,
+    TaskStatus.REWORK: TaskStatus.EM_PROGRESSO,
+    TaskStatus.EM_PROGRESSO: TaskStatus.REVIEW_AGENTICO,
+    TaskStatus.REVIEW_AGENTICO: TaskStatus.REVIEW_HUMANO,
+    TaskStatus.REVIEW_HUMANO: TaskStatus.QA,
+    TaskStatus.QA: TaskStatus.PRONTO,
+    TaskStatus.PRONTO: None,
+    TaskStatus.REJEITADO_CANCELADO: None,
+}
+
 
 class TransitionService:
     """
@@ -90,6 +111,36 @@ class TransitionService:
             bool: True if the move is a legal edge in the flow graph.
         """
         return to_status in _TRANSITION_GRAPH.get(from_status, frozenset())
+
+    @staticmethod
+    def valid_transitions(from_status: TaskStatus) -> list[TaskStatus]:
+        """
+        The full set of legal destinations from a status, for the "próximo
+        status sugerido" endpoint's `valid_transitions` field (ticket 05).
+
+        Args:
+            from_status: The task's current status.
+
+        Returns:
+            list[TaskStatus]: Every legal destination, in `TaskStatus`
+            declaration order (deterministic, not set-iteration order).
+        """
+        legal = _TRANSITION_GRAPH.get(from_status, frozenset())
+        return [status for status in TaskStatus if status in legal]
+
+    @staticmethod
+    def suggested_next_status(from_status: TaskStatus) -> TaskStatus | None:
+        """
+        The single "forward/approve" shortcut destination from a status,
+        or `None` for a terminal status — see `_SUGGESTED_NEXT`.
+
+        Args:
+            from_status: The task's current status.
+
+        Returns:
+            TaskStatus | None: The suggested destination, if any.
+        """
+        return _SUGGESTED_NEXT[from_status]
 
     @staticmethod
     async def _check_wip_gate(db: AsyncSession) -> None:
@@ -144,9 +195,14 @@ class TransitionService:
             to_status: The requested destination status.
             actor_id: The actor performing the move.
             reason: Optional free-text reason. Persisted on the transition
-                row always; if the destination is Rework, the same text is
-                also written to `task.last_return_reason` and as a
-                `Comment` linked to the transition (one input, two writes).
+                row always, and — regardless of destination status —
+                written as a `Comment` linked to the transition (ticket 05:
+                the optional comment-on-status-change applies to any
+                move, not just Rework). If the destination is a
+                Review-Humano/QA→Rework bounce specifically, the same
+                text is ALSO written to `task.last_return_reason` (one
+                input, two writes for that one case; the `Comment` write
+                itself only ever happens once per transition).
 
         Returns:
             Task: The task with its updated status and any automation
@@ -181,6 +237,16 @@ class TransitionService:
             )
         )
 
+        if reason:
+            db.add(
+                Comment(
+                    task_id=task.id,
+                    author_id=actor_id,
+                    body=reason,
+                    transition_id=transition_id,
+                )
+            )
+
         is_rework_return = to_status == TaskStatus.REWORK and from_status in (
             TaskStatus.REVIEW_HUMANO,
             TaskStatus.QA,
@@ -192,14 +258,6 @@ class TransitionService:
             task.priority = _PRIORITY_ESCALATION[task.priority]
             if reason:
                 task.last_return_reason = reason
-                db.add(
-                    Comment(
-                        task_id=task.id,
-                        author_id=actor_id,
-                        body=reason,
-                        transition_id=transition_id,
-                    )
-                )
 
         task.status = to_status
 

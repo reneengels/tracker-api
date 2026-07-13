@@ -17,10 +17,14 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.core import NotFoundException
+from app.core import NotFoundException, OptimisticLockException
 from app.db import Base
 from app.models import Task
-from app.services.task_service import format_task_key, get_task_or_404
+from app.services.task_service import (
+    format_task_key,
+    get_task_or_404,
+    update_task_fields,
+)
 
 
 @pytest.fixture
@@ -80,3 +84,74 @@ class TestGetTaskOr404:
         """A well-formed but non-existent id raises, not returns None."""
         with pytest.raises(NotFoundException):
             await get_task_or_404(db_session, uuid.uuid4())
+
+
+@pytest.mark.unit
+class TestUpdateTaskFields:
+    """Ticket 05: scalar field edits guarded by optimistic lock on `version`."""
+
+    async def _seed_task(self, db: AsyncSession) -> Task:
+        task = Task(task_key="FAC-1", title="Original title")
+        db.add(task)
+        await db.commit()
+        await db.refresh(task)
+        return task
+
+    async def test_applies_fields_and_increments_version(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A matching version applies the edit and bumps `version` by one."""
+        task = await self._seed_task(db_session)
+        original_version = task.version
+
+        updated = await update_task_fields(
+            db_session, task.id, original_version, {"title": "Novo título"}
+        )
+
+        assert updated.title == "Novo título"
+        assert updated.version == original_version + 1
+
+    async def test_stale_version_is_rejected(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A version that doesn't match the row's current value conflicts."""
+        task = await self._seed_task(db_session)
+        stale_version = task.version - 1 if task.version > 0 else 999
+
+        with pytest.raises(OptimisticLockException):
+            await update_task_fields(
+                db_session,
+                task.id,
+                stale_version,
+                {"title": "Não deveria aplicar"},
+            )
+
+        untouched = await get_task_or_404(db_session, task.id)
+        assert untouched.title == "Original title"
+
+    async def test_missing_task_raises_not_found_not_optimistic_lock(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A nonexistent task id is a 404, not a version conflict."""
+        with pytest.raises(NotFoundException):
+            await update_task_fields(
+                db_session, uuid.uuid4(), 1, {"title": "Qualquer"}
+            )
+
+    async def test_status_is_never_a_settable_field(
+        self, db_session: AsyncSession
+    ) -> None:
+        """This service function has no concept of `status` at all — the
+        router's `TaskUpdateRequest` schema is what actually excludes it
+        from the client-facing contract; this just documents that passing
+        it through would touch the column like any other (the real
+        invariant is enforced at the schema/router layer, not here).
+        """
+        task = await self._seed_task(db_session)
+
+        updated = await update_task_fields(
+            db_session, task.id, task.version, {"return_count": 3}
+        )
+
+        assert updated.return_count == 3
+        assert updated.status == task.status

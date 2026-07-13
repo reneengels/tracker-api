@@ -7,12 +7,13 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
+from typing import Any
 import uuid
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import NotFoundException
+from app.core import NotFoundException, OptimisticLockException
 from app.models import Task
 
 TASK_KEY_SEQUENCE = "task_key_seq"
@@ -97,3 +98,50 @@ async def get_task_or_404(db: AsyncSession, task_id: uuid.UUID) -> Task:
     if task is None:
         raise NotFoundException(f"Task {task_id!s} not found")
     return task
+
+
+async def update_task_fields(
+    db: AsyncSession,
+    task_id: uuid.UUID,
+    version: int,
+    fields: dict[str, Any],
+) -> Task:
+    """
+    Apply a partial scalar-field edit guarded by optimistic lock.
+
+    Mirrors the ticket's literal SQL pattern
+    (`WHERE id = :id AND version = :v`): a single conditional UPDATE that
+    only succeeds if the caller's believed `version` still matches the
+    row's current value, incrementing it by one on success. `status` must
+    never be one of `fields` — it is not a valid target for this
+    conditional UPDATE and must go through `TransitionService` instead.
+
+    Args:
+        db: Request-scoped async database session.
+        task_id: The task being edited.
+        version: The version the caller last saw.
+        fields: Column name -> new value, for any subset of the editable
+            scalar fields (already validated/whitelisted by
+            `TaskUpdateRequest`).
+
+    Returns:
+        Task: The freshly reloaded task, fields applied.
+
+    Raises:
+        NotFoundException: If no task with `task_id` exists.
+        OptimisticLockException: If the row's current `version` doesn't
+            match `version` — someone else edited it first.
+    """
+    result = await db.execute(
+        update(Task)
+        .where(Task.id == task_id, Task.version == version)
+        .values(**fields, version=Task.version + 1)
+    )
+    if result.rowcount == 0:
+        await get_task_or_404(
+            db, task_id
+        )  # raises NotFoundException if missing
+        raise OptimisticLockException()
+
+    await db.commit()
+    return await get_task_or_404(db, task_id)

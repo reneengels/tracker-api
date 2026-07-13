@@ -11,7 +11,7 @@ from datetime import datetime
 import uuid
 
 from sqlalchemy import DDL, DateTime, Enum, ForeignKey, Text, event, func
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
 from app.models.task import TaskStatus
@@ -45,6 +45,10 @@ class StatusTransition(Base):
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    actor: Mapped["Actor"] = relationship(  # noqa: F821, UP037
+        "Actor", lazy="selectin", viewonly=True
     )
 
 

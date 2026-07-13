@@ -11,7 +11,7 @@ from datetime import datetime
 import uuid
 
 from sqlalchemy import DateTime, ForeignKey, Text, func
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
 
@@ -42,4 +42,8 @@ class Comment(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    author: Mapped["Actor"] = relationship(  # noqa: F821, UP037
+        "Actor", lazy="selectin", viewonly=True
     )

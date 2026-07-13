@@ -187,3 +187,21 @@ class Task(Base):
         viewonly=True,
         order_by="TaskDependency.created_at",
     )
+    comments: Mapped[list["Comment"]] = relationship(  # noqa: F821, UP037
+        "Comment",
+        lazy="selectin",
+        viewonly=True,
+        order_by="Comment.created_at",
+    )
+    transitions: Mapped[list["StatusTransition"]] = relationship(  # noqa: F821, UP037
+        "StatusTransition",
+        lazy="selectin",
+        viewonly=True,
+        order_by="StatusTransition.created_at",
+    )
+    code_artifacts: Mapped[list["CodeArtifact"]] = relationship(  # noqa: F821, UP037
+        "CodeArtifact",
+        lazy="selectin",
+        viewonly=True,
+        order_by="CodeArtifact.created_at",
+    )

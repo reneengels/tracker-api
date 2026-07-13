@@ -1010,3 +1010,242 @@ class TestDependencies:
 
         assert response.status_code == 200
         assert response.json()["data"]["blocked_by"] == []
+
+
+@pytest.mark.integration
+class TestGetTaskDetail:
+    """`GET /tasks/{id}` — ticket 05's Detalhe da Tarefa payload."""
+
+    async def test_returns_fields_comments_transitions_and_empty_artifacts(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """The detail payload embeds the comment thread, transition
+        history (actor/author inlined, no follow-up lookup needed), and
+        an empty `code_artifacts` list (ticket 08 adds writes).
+        """
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Ver detalhe"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        await client.post(
+            f"/tasks/{task_id}/transitions",
+            json={"to_status": "BACKLOG", "reason": "Specs prontas"},
+            headers=_auth_headers(token),
+        )
+        await client.post(
+            f"/tasks/{task_id}/comments",
+            json={"body": "Comentário avulso"},
+            headers=_auth_headers(token),
+        )
+
+        response = await client.get(
+            f"/tasks/{task_id}", headers=_auth_headers(token)
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["status"] == "BACKLOG"
+        assert data["code_artifacts"] == []
+        assert len(data["transitions"]) == 1
+        assert data["transitions"][0]["from_status"] == "TRIAGEM"
+        assert data["transitions"][0]["to_status"] == "BACKLOG"
+        assert data["transitions"][0]["actor"]["id"] is not None
+        comment_bodies = {c["body"] for c in data["comments"]}
+        assert comment_bodies == {"Specs prontas", "Comentário avulso"}
+        for comment in data["comments"]:
+            assert comment["author"]["name"]
+
+    async def test_unknown_task_returns_404(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A well-formed but non-existent task id returns 404."""
+        token = await _seed_actor_and_token(real_db_session)
+
+        response = await client.get(
+            "/tasks/00000000-0000-0000-0000-000000000000",
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 404
+
+
+@pytest.mark.integration
+class TestUpdateTask:
+    """`PATCH /tasks/{id}` — scalar field edits guarded by `version`."""
+
+    async def test_updates_fields_with_the_current_version(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A matching `version` applies the edit and increments it."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks", json={"title": "Original"}, headers=_auth_headers(token)
+        )
+        task = create_response.json()["data"]
+
+        response = await client.patch(
+            f"/tasks/{task['id']}",
+            json={
+                "version": task["version"],
+                "title": "Título revisado",
+                "priority": "HIGH",
+            },
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["title"] == "Título revisado"
+        assert data["priority"] == "HIGH"
+        assert data["version"] == task["version"] + 1
+
+    async def test_stale_version_is_rejected_with_409(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Editing with an outdated `version` conflicts, doesn't silently
+        overwrite a concurrent change.
+        """
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks", json={"title": "Original"}, headers=_auth_headers(token)
+        )
+        task = create_response.json()["data"]
+        await client.patch(
+            f"/tasks/{task['id']}",
+            json={"version": task["version"], "title": "Primeira edição"},
+            headers=_auth_headers(token),
+        )
+
+        response = await client.patch(
+            f"/tasks/{task['id']}",
+            json={
+                "version": task["version"],  # stale — already bumped above
+                "title": "Segunda edição, versão desatualizada",
+            },
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 409
+        assert "message" in response.json()
+
+    async def test_status_is_not_an_accepted_field(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """`status` isn't part of the PATCH contract at all — sending it
+        is rejected by request validation, not silently ignored or
+        applied (status changes must go through `/transitions`).
+        """
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Sem status aqui"},
+            headers=_auth_headers(token),
+        )
+        task = create_response.json()["data"]
+
+        response = await client.patch(
+            f"/tasks/{task['id']}",
+            json={"version": task["version"], "status": "PRONTO"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 422
+
+
+@pytest.mark.integration
+class TestNextStatus:
+    """`GET /tasks/{id}/next-status` — derived from the real flow graph."""
+
+    async def test_reflects_the_real_graph_for_the_current_status(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A freshly created task (Triagem) suggests Backlog and allows
+        both the forward and the discard path.
+        """
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Qual o próximo status"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+
+        response = await client.get(
+            f"/tasks/{task_id}/next-status", headers=_auth_headers(token)
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["suggested"] == "BACKLOG"
+        assert set(data["valid_transitions"]) == {
+            "BACKLOG",
+            "REJEITADO_CANCELADO",
+        }
+
+    async def test_terminal_status_suggests_nothing(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """`PRONTO` has no suggestion and no valid transitions at all."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Já concluída"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+        await _force_task_status(real_db_session, task_id, TaskStatus.PRONTO)
+
+        response = await client.get(
+            f"/tasks/{task_id}/next-status", headers=_auth_headers(token)
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["suggested"] is None
+        assert data["valid_transitions"] == []
+
+
+@pytest.mark.integration
+class TestCreateComment:
+    """`POST /tasks/{id}/comments` — freestanding comments."""
+
+    async def test_creates_a_freestanding_comment(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A comment created here has no `transition_id`, author embedded."""
+        token = await _seed_actor_and_token(real_db_session)
+        create_response = await client.post(
+            "/tasks",
+            json={"title": "Para comentar"},
+            headers=_auth_headers(token),
+        )
+        task_id = create_response.json()["data"]["id"]
+
+        response = await client.post(
+            f"/tasks/{task_id}/comments",
+            json={"body": "Contexto para quem pegar em seguida"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 201
+        data = response.json()["data"]
+        assert data["body"] == "Contexto para quem pegar em seguida"
+        assert data["transition_id"] is None
+        assert data["author"]["name"]
+
+    async def test_unknown_task_returns_404(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Commenting on a nonexistent task returns 404."""
+        token = await _seed_actor_and_token(real_db_session)
+
+        response = await client.post(
+            "/tasks/00000000-0000-0000-0000-000000000000/comments",
+            json={"body": "Ninguém vai ler isso"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 404
