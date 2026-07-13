@@ -781,3 +781,232 @@ class TestCollaborators:
 
         assert response.status_code == 200
         assert response.json()["data"]["collaborators"] == []
+
+
+@pytest.mark.integration
+class TestDependencies:
+    """`POST`/`DELETE /tasks/{id}/dependencies` — "blocked by" references.
+
+    Contract #3 from docs/04-arquitetura-tecnica.md §5: purely
+    informational, independent of `version`, never touches `status`.
+    """
+
+    async def test_add_dependency_lists_the_blocker(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Adding a blocker surfaces it in `blocked_by`."""
+        token = await _seed_actor_and_token(real_db_session)
+        blocked = await client.post(
+            "/tasks", json={"title": "Bloqueada"}, headers=_auth_headers(token)
+        )
+        blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora"},
+            headers=_auth_headers(token),
+        )
+        blocked_id = blocked.json()["data"]["id"]
+        blocker_id = blocker.json()["data"]["id"]
+
+        response = await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": blocker_id},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        blocked_by = response.json()["data"]["blocked_by"]
+        assert len(blocked_by) == 1
+        assert blocked_by[0]["id"] == blocker_id
+
+    async def test_add_dependency_is_idempotent(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Adding the same blocker twice leaves a single entry."""
+        token = await _seed_actor_and_token(real_db_session)
+        blocked = await client.post(
+            "/tasks", json={"title": "Bloqueada"}, headers=_auth_headers(token)
+        )
+        blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora"},
+            headers=_auth_headers(token),
+        )
+        blocked_id = blocked.json()["data"]["id"]
+        blocker_id = blocker.json()["data"]["id"]
+
+        await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": blocker_id},
+            headers=_auth_headers(token),
+        )
+        response = await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": blocker_id},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        assert len(response.json()["data"]["blocked_by"]) == 1
+
+    async def test_add_dependency_does_not_change_status_or_version(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Adding a blocker leaves `status` and `version` untouched."""
+        token = await _seed_actor_and_token(real_db_session)
+        blocked = await client.post(
+            "/tasks", json={"title": "Bloqueada"}, headers=_auth_headers(token)
+        )
+        blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora"},
+            headers=_auth_headers(token),
+        )
+        blocked_id = blocked.json()["data"]["id"]
+        original_status = blocked.json()["data"]["status"]
+        original_version = blocked.json()["data"]["version"]
+
+        response = await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": blocker.json()["data"]["id"]},
+            headers=_auth_headers(token),
+        )
+
+        data = response.json()["data"]
+        assert data["status"] == original_status
+        assert data["version"] == original_version
+
+    async def test_add_dependency_rejects_self_reference(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A task cannot be registered as its own blocker."""
+        token = await _seed_actor_and_token(real_db_session)
+        created = await client.post(
+            "/tasks", json={"title": "Sozinha"}, headers=_auth_headers(token)
+        )
+        task_id = created.json()["data"]["id"]
+
+        response = await client.post(
+            f"/tasks/{task_id}/dependencies",
+            json={"depends_on_task_id": task_id},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 422
+
+    async def test_add_dependency_rejects_a_nonexistent_blocker(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Referencing a blocker id that doesn't exist returns 404."""
+        token = await _seed_actor_and_token(real_db_session)
+        created = await client.post(
+            "/tasks", json={"title": "Alvo"}, headers=_auth_headers(token)
+        )
+        task_id = created.json()["data"]["id"]
+
+        response = await client.post(
+            f"/tasks/{task_id}/dependencies",
+            json={"depends_on_task_id": "00000000-0000-0000-0000-000000000000"},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 404
+
+    async def test_task_can_have_multiple_blockers(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A task can be blocked by more than one other task."""
+        token = await _seed_actor_and_token(real_db_session)
+        blocked = await client.post(
+            "/tasks", json={"title": "Bloqueada"}, headers=_auth_headers(token)
+        )
+        first_blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora 1"},
+            headers=_auth_headers(token),
+        )
+        second_blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora 2"},
+            headers=_auth_headers(token),
+        )
+        blocked_id = blocked.json()["data"]["id"]
+
+        await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": first_blocker.json()["data"]["id"]},
+            headers=_auth_headers(token),
+        )
+        response = await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": second_blocker.json()["data"]["id"]},
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        assert len(response.json()["data"]["blocked_by"]) == 2
+
+    async def test_remove_dependency_removes_only_that_blocker(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Removing one blocker leaves the others in place."""
+        token = await _seed_actor_and_token(real_db_session)
+        blocked = await client.post(
+            "/tasks", json={"title": "Bloqueada"}, headers=_auth_headers(token)
+        )
+        first_blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora 1"},
+            headers=_auth_headers(token),
+        )
+        second_blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora 2"},
+            headers=_auth_headers(token),
+        )
+        blocked_id = blocked.json()["data"]["id"]
+        first_id = first_blocker.json()["data"]["id"]
+        second_id = second_blocker.json()["data"]["id"]
+        await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": first_id},
+            headers=_auth_headers(token),
+        )
+        await client.post(
+            f"/tasks/{blocked_id}/dependencies",
+            json={"depends_on_task_id": second_id},
+            headers=_auth_headers(token),
+        )
+
+        response = await client.delete(
+            f"/tasks/{blocked_id}/dependencies/{first_id}",
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        remaining = response.json()["data"]["blocked_by"]
+        assert len(remaining) == 1
+        assert remaining[0]["id"] == second_id
+
+    async def test_remove_dependency_is_idempotent_when_not_a_blocker(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Removing a blocker that was never set is a no-op, not an error."""
+        token = await _seed_actor_and_token(real_db_session)
+        blocked = await client.post(
+            "/tasks", json={"title": "Bloqueada"}, headers=_auth_headers(token)
+        )
+        blocker = await client.post(
+            "/tasks",
+            json={"title": "Bloqueadora"},
+            headers=_auth_headers(token),
+        )
+        blocked_id = blocked.json()["data"]["id"]
+        blocker_id = blocker.json()["data"]["id"]
+
+        response = await client.delete(
+            f"/tasks/{blocked_id}/dependencies/{blocker_id}",
+            headers=_auth_headers(token),
+        )
+
+        assert response.status_code == 200
+        assert response.json()["data"]["blocked_by"] == []

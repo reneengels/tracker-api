@@ -16,10 +16,12 @@ from app.dependecies import CurrentActorDep
 from app.schemas.api import (
     SuccessResponse,
     TaskCreateRequest,
+    TaskDependencyCreateRequest,
     TaskResponse,
     TaskTransitionRequest,
 )
 from app.services.collaborator_service import join_task, leave_task
+from app.services.dependency_service import add_dependency, remove_dependency
 from app.services.task_service import create_task, get_task_or_404, list_tasks
 from app.services.transition_service import TransitionService
 
@@ -174,5 +176,81 @@ async def leave_task_endpoint(
     updated = await leave_task(db, task, actor.id)
     return SuccessResponse(
         message="Left task",
+        data=TaskResponse.model_validate(updated),
+    )
+
+
+@router.post(
+    "/{task_id}/dependencies", response_model=SuccessResponse[TaskResponse]
+)
+async def add_dependency_endpoint(
+    task_id: UUID,
+    payload: TaskDependencyCreateRequest,
+    db: DbSessionDep,
+    _actor: CurrentActorDep,
+) -> SuccessResponse[TaskResponse]:
+    """
+    Register another task as a blocker of this task.
+
+    Purely a reference (docs/04-arquitetura-tecnica.md §4): idempotent,
+    independent of `Task.version`, legal in any status, and never
+    changes `Task.status` — no transition is gated by it.
+
+    Args:
+        task_id: The task being blocked.
+        payload: The blocking task's id.
+        db: Request-scoped async database session.
+        _actor: Authenticated actor (session-validation gate).
+
+    Returns:
+        SuccessResponse[TaskResponse]: The task with its updated
+        `blocked_by` list.
+
+    Raises:
+        NotFoundException: If `task_id` or `depends_on_task_id` doesn't
+            exist.
+        ValidationException: If `depends_on_task_id` equals `task_id`.
+    """
+    task = await get_task_or_404(db, task_id)
+    updated = await add_dependency(db, task, payload.depends_on_task_id)
+    return SuccessResponse(
+        message="Dependency added",
+        data=TaskResponse.model_validate(updated),
+    )
+
+
+@router.delete(
+    "/{task_id}/dependencies/{depends_on_task_id}",
+    response_model=SuccessResponse[TaskResponse],
+)
+async def remove_dependency_endpoint(
+    task_id: UUID,
+    depends_on_task_id: UUID,
+    db: DbSessionDep,
+    _actor: CurrentActorDep,
+) -> SuccessResponse[TaskResponse]:
+    """
+    Remove a blocker reference from this task.
+
+    Idempotent (a no-op if it wasn't a blocker), independent of
+    `Task.version`, legal in any status, and never changes `Task.status`.
+
+    Args:
+        task_id: The task being unblocked.
+        depends_on_task_id: The blocking task's id to remove.
+        db: Request-scoped async database session.
+        _actor: Authenticated actor.
+
+    Returns:
+        SuccessResponse[TaskResponse]: The task with its updated
+        `blocked_by` list.
+
+    Raises:
+        NotFoundException: If `task_id` doesn't exist.
+    """
+    task = await get_task_or_404(db, task_id)
+    updated = await remove_dependency(db, task, depends_on_task_id)
+    return SuccessResponse(
+        message="Dependency removed",
         data=TaskResponse.model_validate(updated),
     )

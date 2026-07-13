@@ -37,6 +37,12 @@ class TaskTransitionRequest(BaseModel):
     reason: str | None = None
 
 
+class TaskDependencyCreateRequest(BaseModel):
+    """The task to register as a blocker of the target task."""
+
+    depends_on_task_id: UUID
+
+
 class ActorLite(BaseModel):
     """
     Minimal, non-sensitive projection of an `Actor` for embedding in
@@ -50,6 +56,21 @@ class ActorLite(BaseModel):
     id: UUID
     name: str
     type: ActorType
+
+
+class TaskLite(BaseModel):
+    """
+    Minimal projection of a `Task` for embedding as a blocker reference
+    (`TaskResponse.blocked_by`) — enough to render a reference chip
+    (key, title, status) without a follow-up request per blocker.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    task_key: str
+    title: str
+    status: TaskStatus
 
 
 class TaskResponse(BaseModel):
@@ -77,3 +98,4 @@ class TaskResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     collaborators: list[ActorLite]
+    blocked_by: list[TaskLite]
