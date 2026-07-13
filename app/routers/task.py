@@ -12,7 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, status
 
 from app.db import DbSessionDep
-from app.dependecies import CurrentActorDep
+from app.dependecies import CurrentActorDep, EventBusDep
 from app.schemas.api import (
     CommentCreateRequest,
     CommentResponse,
@@ -98,6 +98,7 @@ async def transition_task_endpoint(
     payload: TaskTransitionRequest,
     db: DbSessionDep,
     actor: CurrentActorDep,
+    event_bus: EventBusDep,
 ) -> SuccessResponse[TaskResponse]:
     """
     Move a task to a new status via `TransitionService`.
@@ -108,6 +109,7 @@ async def transition_task_endpoint(
         db: Request-scoped async database session.
         actor: Authenticated actor performing the move, recorded as
             `StatusTransition.actor_id`.
+        event_bus: Real-time fan-out sink (ticket 06).
 
     Returns:
         SuccessResponse[TaskResponse]: The task with its updated status.
@@ -119,7 +121,7 @@ async def transition_task_endpoint(
     """
     task = await get_task_or_404(db, task_id)
     updated = await TransitionService.transition(
-        db, task, payload.to_status, actor.id, payload.reason
+        db, task, payload.to_status, actor.id, payload.reason, event_bus
     )
     return SuccessResponse(
         message="Task transitioned",
@@ -373,6 +375,7 @@ async def create_comment_endpoint(
     payload: CommentCreateRequest,
     db: DbSessionDep,
     actor: CurrentActorDep,
+    event_bus: EventBusDep,
 ) -> SuccessResponse[CommentResponse]:
     """
     Add a freestanding comment to a task's thread.
@@ -386,6 +389,7 @@ async def create_comment_endpoint(
         payload: Comment text.
         db: Request-scoped async database session.
         actor: The authenticated actor authoring the comment.
+        event_bus: Real-time fan-out sink (ticket 06).
 
     Returns:
         SuccessResponse[CommentResponse]: The created comment, author
@@ -396,7 +400,7 @@ async def create_comment_endpoint(
         NotFoundException: If `task_id` doesn't exist.
     """
     task = await get_task_or_404(db, task_id)
-    comment = await create_comment(db, task, actor.id, payload.body)
+    comment = await create_comment(db, task, actor.id, payload.body, event_bus)
     return SuccessResponse(
         message="Comment added", data=CommentResponse.model_validate(comment)
     )

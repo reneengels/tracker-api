@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import (
 from app.db import Base
 from app.models import Actor, ActorRole, ActorType, Task
 from app.services.comment_service import create_comment
+from app.services.event_bus import InMemoryEventBus
 
 
 @pytest.fixture
@@ -90,3 +91,33 @@ class TestCreateComment:
 
         assert comment.author.id == actor.id
         assert comment.author.name == "Test PO"
+
+
+@pytest.mark.unit
+class TestCommentEventPublishing:
+    """Ticket 06: `create_comment` publishes a `comment_created` event."""
+
+    async def test_publishes_a_comment_created_event(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Creating a comment publishes the exact expected payload."""
+        task = await _seed_task(db_session)
+        actor = await _seed_actor(db_session)
+        bus = InMemoryEventBus()
+        queue = bus.subscribe()
+
+        comment = await create_comment(
+            db_session, task, actor.id, "Contexto", event_bus=bus
+        )
+
+        event = queue.get_nowait()
+        created_at = event.pop("created_at")
+        assert event == {
+            "event": "comment_created",
+            "task_id": str(task.id),
+            "comment_id": str(comment.id),
+            "author_id": str(actor.id),
+            "transition_id": None,
+        }
+        assert isinstance(created_at, str)
+        assert created_at
