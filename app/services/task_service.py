@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core import NotFoundException, OptimisticLockException
-from app.models import Task
+from app.models import DemandSource, Task
 
 # `Task.blocked_by` is a self-referential many-to-many relationship
 # (secondary="task_dependency"); its declarative `lazy="selectin"` mapper
@@ -52,7 +52,10 @@ async def _next_task_key(db: AsyncSession) -> str:
 
 
 async def create_task(
-    db: AsyncSession, title: str, description: str | None
+    db: AsyncSession,
+    title: str,
+    description: str | None,
+    demand_source: DemandSource | None = None,
 ) -> Task:
     """
     Create a task with the minimal human-supplied fields.
@@ -65,12 +68,21 @@ async def create_task(
         db: Request-scoped async database session.
         title: Task title.
         description: Optional markdown description.
+        demand_source: Explicit demand source (e.g. `AGENTE_PO` for the
+            Agente PO MCP persona, ticket 09). `None` (the REST endpoint's
+            behavior, unchanged) leaves it to the model's `PO` default.
 
     Returns:
         Task: The newly created, persisted task.
     """
+    kwargs: dict[str, object] = {}
+    if demand_source is not None:
+        kwargs["demand_source"] = demand_source
     task = Task(
-        task_key=await _next_task_key(db), title=title, description=description
+        task_key=await _next_task_key(db),
+        title=title,
+        description=description,
+        **kwargs,
     )
     db.add(task)
     await db.commit()

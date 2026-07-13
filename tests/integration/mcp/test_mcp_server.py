@@ -27,6 +27,7 @@ from app.models import (
     Actor,
     ActorRole,
     ActorType,
+    DemandSource,
     Task,
     TaskActor,
     TaskPriority,
@@ -34,6 +35,36 @@ from app.models import (
     TaskType,
 )
 from app.services.agent_token_service import create_agent_token
+from app.services.transition_service import TransitionService
+
+# A deliberately broad scope — simulating a misconfigured/maximally
+# permissive token — used to prove Barreira 2 (the domain-level check)
+# blocks the forbidden gate transitions regardless of what the token's
+# scope allows (ticket 09).
+_ALL_KNOWN_TOOLS = [
+    "list_backlog",
+    "claim_task",
+    "get_task_detail",
+    "add_comment",
+    "attach_code_artifact",
+    "move_status",
+    "create_task_as_po",
+    "list_my_tasks",
+]
+
+
+async def _seed_human_actor(
+    db: AsyncSession, name: str = "Human Reviewer"
+) -> Actor:
+    """Create a human Actor for simulating a REST/human-driven transition."""
+    actor = Actor(
+        id=uuid.uuid4(), type=ActorType.HUMAN, name=name, role=ActorRole.DEV
+    )
+    db.add(actor)
+    await db.commit()
+    await db.refresh(actor)
+    return actor
+
 
 # Real Host header required by the SDK's DNS-rebinding protection default
 # (`allowed_hosts=["localhost:*", ...]` — a bare "localhost" with no port
@@ -530,3 +561,221 @@ class TestMoveStatus:
         assert result.isError is not True
         await real_db_session.refresh(task)
         assert task.status == TaskStatus.REVIEW_AGENTICO
+
+
+class TestBarreiraDupla:
+    """Ticket 09: an ai_agent can never act as the human evaluator at
+    Review Humano/QA, even with a maximally permissive token scope."""
+
+    async def test_agent_cannot_advance_review_humano_to_qa(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """REVIEW_HUMANO -> QA (the approve path) is rejected for an agent."""
+        _, token = await _seed_agent(real_db_session, scope=_ALL_KNOWN_TOOLS)
+        task = await _seed_task(
+            real_db_session, status=TaskStatus.REVIEW_HUMANO
+        )
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "move_status",
+                {"task_id": str(task.id), "to_status": "QA"},
+            )
+
+        assert result.isError is True
+        await real_db_session.refresh(task)
+        assert task.status == TaskStatus.REVIEW_HUMANO
+
+    async def test_agent_cannot_reject_review_humano_to_rework(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """REVIEW_HUMANO -> REWORK (the reject path) is also blocked — the
+        barrier covers both directions, not just approval."""
+        _, token = await _seed_agent(real_db_session, scope=_ALL_KNOWN_TOOLS)
+        task = await _seed_task(
+            real_db_session, status=TaskStatus.REVIEW_HUMANO
+        )
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "move_status",
+                {"task_id": str(task.id), "to_status": "REWORK"},
+            )
+
+        assert result.isError is True
+        await real_db_session.refresh(task)
+        assert task.status == TaskStatus.REVIEW_HUMANO
+
+    async def test_agent_cannot_advance_qa_to_pronto(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """QA -> PRONTO is rejected even with a maximally permissive token."""
+        _, token = await _seed_agent(real_db_session, scope=_ALL_KNOWN_TOOLS)
+        task = await _seed_task(real_db_session, status=TaskStatus.QA)
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "move_status",
+                {"task_id": str(task.id), "to_status": "PRONTO"},
+            )
+
+        assert result.isError is True
+        await real_db_session.refresh(task)
+        assert task.status == TaskStatus.QA
+
+    async def test_human_actor_is_unaffected_by_the_barrier(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """Regression guard: a human actor still passes REVIEW_HUMANO -> QA
+        via the same `TransitionService.transition` the barrier lives in."""
+        human = await _seed_human_actor(real_db_session)
+        task = await _seed_task(
+            real_db_session, status=TaskStatus.REVIEW_HUMANO
+        )
+
+        updated = await TransitionService.transition(
+            real_db_session, task, TaskStatus.QA, human.id
+        )
+
+        assert updated.status == TaskStatus.QA
+
+
+class TestCreateTaskAsPo:
+    """Ticket 09: the Agente PO persona creates tasks like a human would."""
+
+    async def test_creates_in_triagem_with_agente_po_demand_source(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """Lands in TRIAGEM, never skipping to Backlog; demand_source
+        is AGENTE_PO."""
+        _, token = await _seed_agent(
+            real_db_session, scope=["create_task_as_po"]
+        )
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "create_task_as_po",
+                {"title": "Bug report from monitoring", "description": "..."},
+            )
+
+        assert result.isError is not True
+        payload = json.loads(result.content[0].text)
+        assert payload["status"] == "TRIAGEM"
+        assert payload["demand_source"] == "AGENTE_PO"
+
+        created = await real_db_session.execute(
+            select(Task).where(Task.id == uuid.UUID(payload["id"]))
+        )
+        task = created.scalar_one()
+        assert task.status == TaskStatus.TRIAGEM
+        assert task.demand_source == DemandSource.AGENTE_PO
+
+
+class TestListMyTasks:
+    """Ticket 09: an agent detects a human's approve/reprove on next poll."""
+
+    async def test_reflects_a_recent_reprovacao_with_reason(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """A task the agent collaborates on, sent back to Rework by a
+        human, shows up as REWORK with `last_return_reason` populated."""
+        actor_id, token = await _seed_agent(
+            real_db_session, scope=["list_my_tasks"]
+        )
+        human = await _seed_human_actor(real_db_session)
+        task = await _seed_task(
+            real_db_session, status=TaskStatus.REVIEW_HUMANO
+        )
+        real_db_session.add(TaskActor(task_id=task.id, actor_id=actor_id))
+        await real_db_session.commit()
+
+        await TransitionService.transition(
+            real_db_session,
+            task,
+            TaskStatus.REWORK,
+            human.id,
+            reason="Faltou tratar o caso de borda X",
+        )
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool("list_my_tasks", {})
+
+        assert result.isError is not True
+        items = [json.loads(block.text) for block in result.content]
+        mine = next(item for item in items if item["id"] == str(task.id))
+        assert mine["status"] == "REWORK"
+        assert mine["last_return_reason"] == "Faltou tratar o caso de borda X"
+        assert mine["return_count"] == 1
+
+    async def test_reflects_a_recent_aprovacao(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """A task the agent collaborates on, approved past QA by a human,
+        shows up as PRONTO."""
+        actor_id, token = await _seed_agent(
+            real_db_session, scope=["list_my_tasks"]
+        )
+        human = await _seed_human_actor(real_db_session)
+        task = await _seed_task(real_db_session, status=TaskStatus.QA)
+        real_db_session.add(TaskActor(task_id=task.id, actor_id=actor_id))
+        await real_db_session.commit()
+
+        await TransitionService.transition(
+            real_db_session, task, TaskStatus.PRONTO, human.id
+        )
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool("list_my_tasks", {})
+
+        assert result.isError is not True
+        items = [json.loads(block.text) for block in result.content]
+        mine = next(item for item in items if item["id"] == str(task.id))
+        assert mine["status"] == "PRONTO"

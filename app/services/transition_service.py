@@ -13,9 +13,15 @@ import uuid
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import InvalidTransitionException, TaskAlreadyClaimedException
+from app.core import (
+    AgentGateForbiddenException,
+    InvalidTransitionException,
+    TaskAlreadyClaimedException,
+)
 from app.models import (
     TASK_STATUS_LABELS_PT,
+    Actor,
+    ActorType,
     Comment,
     ReworkOriginStage,
     StatusTransition,
@@ -228,8 +234,19 @@ class TransitionService:
                 from the task's current status, or if a Backlog→Fila move
                 is blocked by a gated bottleneck at its WIP limit. The
                 message is PT-BR and safe to show directly to the user.
+            AgentGateForbiddenException: If the acting actor is an
+                `ai_agent` and the task's current status is
+                `REVIEW_HUMANO` or `QA` (ticket 09, barreira dupla) —
+                checked before graph validity, and independent of the
+                caller's token scope (Barreira 1 is a token-issuance
+                concern; this is the domain-level redundancy).
         """
         from_status = task.status
+        if from_status in (TaskStatus.REVIEW_HUMANO, TaskStatus.QA):
+            actor = await db.get(Actor, actor_id)
+            if actor is not None and actor.type == ActorType.AI_AGENT:
+                raise AgentGateForbiddenException()
+
         if not cls.is_valid(from_status, to_status):
             from_label = TASK_STATUS_LABELS_PT[from_status]
             to_label = TASK_STATUS_LABELS_PT[to_status]

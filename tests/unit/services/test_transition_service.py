@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.core import InvalidTransitionException
+from app.core import AgentGateForbiddenException, InvalidTransitionException
 from app.db import Base
 from app.models import (
     Actor,
@@ -70,6 +70,19 @@ async def _seed_actor(db: AsyncSession) -> Actor:
         name="Test Dev",
         email="dev@factory.dev",
         role=ActorRole.DEV,
+        active=True,
+    )
+    db.add(actor)
+    await db.commit()
+    await db.refresh(actor)
+    return actor
+
+
+async def _seed_agent_actor(db: AsyncSession) -> Actor:
+    actor = Actor(
+        type=ActorType.AI_AGENT,
+        name="Test Agent",
+        role=ActorRole.AI_AGENT,
         active=True,
     )
     db.add(actor)
@@ -625,3 +638,63 @@ class TestTransitionEventPublishing:
             )
 
         assert queue.qsize() == 0
+
+
+@pytest.mark.unit
+class TestAgentGateBarrier:
+    """Ticket 09: an ai_agent actor is barred from Review Humano/QA moves,
+    in either direction, regardless of the graph edge's own legality."""
+
+    @pytest.mark.parametrize(
+        ("from_status", "to_status"),
+        [
+            (TaskStatus.REVIEW_HUMANO, TaskStatus.QA),
+            (TaskStatus.REVIEW_HUMANO, TaskStatus.REWORK),
+            (TaskStatus.QA, TaskStatus.PRONTO),
+            (TaskStatus.QA, TaskStatus.REWORK),
+        ],
+    )
+    async def test_agent_actor_is_rejected(
+        self,
+        db_session: AsyncSession,
+        from_status: TaskStatus,
+        to_status: TaskStatus,
+    ) -> None:
+        """Every legal edge out of Review Humano/QA is still forbidden
+        for an ai_agent actor — approve and reject alike."""
+        task = await _seed_task(db_session, status=from_status)
+        agent = await _seed_agent_actor(db_session)
+
+        with pytest.raises(AgentGateForbiddenException):
+            await TransitionService.transition(
+                db_session, task, to_status, agent.id
+            )
+
+        assert task.status == from_status
+
+    async def test_human_actor_is_unaffected(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The barrier only checks actor type — a human sails through."""
+        task = await _seed_task(db_session, status=TaskStatus.REVIEW_HUMANO)
+        human = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.QA, human.id
+        )
+
+        assert updated.status == TaskStatus.QA
+
+    async def test_agent_actor_is_unaffected_outside_the_gate(
+        self, db_session: AsyncSession
+    ) -> None:
+        """An agent can still move a task INTO Review Humano, and act on
+        tasks elsewhere in the flow (e.g. Em Progresso -> Review Agêntico)."""
+        task = await _seed_task(db_session, status=TaskStatus.REVIEW_AGENTICO)
+        agent = await _seed_agent_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session, task, TaskStatus.REVIEW_HUMANO, agent.id
+        )
+
+        assert updated.status == TaskStatus.REVIEW_HUMANO
