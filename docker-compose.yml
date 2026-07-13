@@ -47,6 +47,16 @@ services:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-tracker}:${POSTGRES_PASSWORD:-tracker}@db:5432/${POSTGRES_DB:-tracker}
     env_file:
       - .env
+    # Override the image's inherited HEALTHCHECK (which pings the API
+    # service's port 8000 /health) — this service listens on 8001, and
+    # its only route (/mcp) requires a bearer token, so it never returns
+    # 200 even when healthy. A plain TCP-connect check is the honest one.
+    healthcheck:
+      test: ["CMD", "/code/.venv/bin/python", "-c", "import socket; socket.create_connection(('localhost', 8001), timeout=3)"]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
     depends_on:
       db:
         condition: service_healthy
