@@ -53,7 +53,7 @@ async def lifespan(app: FastAPI):
     # with a same-process fallback if Postgres isn't reachable at startup
     # (e.g. local dev without Docker running yet) — degraded (no fan-out
     # across replicas) but keeps the app booting instead of crashing.
-    event_bus = PostgresEventBus(settings.DATABASE_URL)
+    event_bus = PostgresEventBus(settings.effective_listen_database_url)
     try:
         await event_bus.start()
         logger.info("Event bus: connected to Postgres LISTEN/NOTIFY")
