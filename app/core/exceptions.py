@@ -129,6 +129,36 @@ class InvalidTransitionException(APIException):
         )
 
 
+class TaskAlreadyClaimedException(APIException):
+    """
+    Exception for a losing `TransitionService.claim()` race (ticket 07).
+
+    Raised when the atomic conditional claim UPDATE affects zero rows —
+    another agent already claimed the item, or it's no longer in a
+    claimable status (`FILA`/`REWORK`) by the time this call ran.
+    """
+
+    def __init__(
+        self,
+        detail: str = (
+            "Este item já foi pego por outro agente ou não está mais "
+            "disponível para claim."
+        ),
+    ):
+        """
+        Initialize task-already-claimed exception.
+
+        Args:
+            detail: PT-BR explanation, safe to surface directly to the
+                calling agent.
+        """
+        super().__init__(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=detail,
+            error_code="TASK_ALREADY_CLAIMED",
+        )
+
+
 class OptimisticLockException(APIException):
     """Exception for a scalar field edit rejected by a stale `Task.version`."""
 

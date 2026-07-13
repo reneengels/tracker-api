@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     PORT: int = 8000
     WORKERS: int = 1
 
+    # MCP server (Processo B, ticket 07) — same image, separate entrypoint
+    # (mcp_main.py) and port from the REST+WebSocket API above.
+    MCP_PORT: int = 8001
+
     # CORS
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:8080"]
 

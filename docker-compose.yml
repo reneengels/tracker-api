@@ -34,22 +34,25 @@ services:
     networks:
       - tracker-network
 
-  # Placeholder for ticket 07: same image as `api`, different entrypoint.
-  # Uncomment and adjust `command` once the MCP entrypoint exists.
-  # mcp:
-  #   <<: *app-build
-  #   container_name: tracker-mcp
-  #   command: ["/code/.venv/bin/python", "mcp_main.py"]
-  #   environment:
-  #     - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-tracker}:${POSTGRES_PASSWORD:-tracker}@db:5432/${POSTGRES_DB:-tracker}
-  #   env_file:
-  #     - .env
-  #   depends_on:
-  #     db:
-  #       condition: service_healthy
-  #   restart: unless-stopped
-  #   networks:
-  #     - tracker-network
+  # Processo B (ticket 07): same image as `api`, different entrypoint —
+  # exposed only on the internal network (docs/03-colaboracao-agentes-mcp.md
+  # §7 "MCP é exposto apenas na rede interna"), no host port mapping.
+  mcp:
+    <<: *app-build
+    container_name: tracker-mcp
+    command: ["/code/.venv/bin/python", "mcp_main.py"]
+    environment:
+      - HOST=0.0.0.0
+      - MCP_PORT=8001
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-tracker}:${POSTGRES_PASSWORD:-tracker}@db:5432/${POSTGRES_DB:-tracker}
+    env_file:
+      - .env
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - tracker-network
 
   db:
     image: postgres:16-alpine

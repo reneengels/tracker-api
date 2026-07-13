@@ -8,6 +8,7 @@ Copyright (c) 2025 Factory. All rights reserved.
 """
 
 from .actor import Actor, ActorRole, ActorType
+from .agent_token import AgentToken
 from .code_artifact import CodeArtifact, CodeArtifactKind
 from .comment import Comment
 from .status_transition import StatusTransition
@@ -29,6 +30,7 @@ __all__ = [
     "Actor",
     "ActorRole",
     "ActorType",
+    "AgentToken",
     "CodeArtifact",
     "CodeArtifactKind",
     "Comment",

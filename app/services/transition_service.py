@@ -10,21 +10,23 @@ Copyright (c) 2025 Factory. All rights reserved.
 from datetime import UTC, datetime
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import InvalidTransitionException
+from app.core import InvalidTransitionException, TaskAlreadyClaimedException
 from app.models import (
     TASK_STATUS_LABELS_PT,
     Comment,
     ReworkOriginStage,
     StatusTransition,
     Task,
+    TaskActor,
     TaskPriority,
     TaskStatus,
     TaskType,
     WorkflowConfig,
 )
+from app.services.collaborator_service import _insert_ignoring_conflict
 from app.services.event_bus import EventBus, InMemoryEventBus
 
 # Shared no-op-in-practice default for callers that don't care about
@@ -312,3 +314,106 @@ class TransitionService:
         await db.commit()
         await db.refresh(task)
         return task
+
+    @classmethod
+    async def claim(
+        cls,
+        db: AsyncSession,
+        task_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        event_bus: EventBus = _DEFAULT_EVENT_BUS,
+    ) -> Task:
+        """
+        Atomically claim a `FILA`/`REWORK` task for an agent (ticket 07):
+        move it to `EM_PROGRESSO` and add the caller as a collaborator, in
+        a single race-safe operation. If two callers race for the same
+        item, exactly one succeeds.
+
+        Unlike `transition()`'s read-then-write pattern (fine for a single
+        human clicking once), this issues a genuinely atomic conditional
+        `UPDATE ... WHERE id = :id AND status = :candidate` per candidate
+        origin status, checked in priority order (`REWORK` before `FILA`,
+        docs/02-workflow-scrumban.md §3 "Rework é sempre drenado
+        primeiro"). Postgres's row-level locking makes the WHERE clause
+        the actual mutex: a concurrent caller's UPDATE blocks on the same
+        row until the winner's transaction commits, then re-evaluates its
+        predicate against the now-`EM_PROGRESSO` row and affects zero rows
+        — no explicit `SELECT ... FOR UPDATE` needed. This remains the
+        sole write-port for `task.status` (docs/04-arquitetura-tecnica.md
+        §4 invariant) — just a second, specialized method on the same
+        class, not a bypass.
+
+        Args:
+            db: Request-scoped async database session.
+            task_id: The task to claim.
+            actor_id: The claiming agent's actor id.
+            event_bus: Real-time fan-out sink (ticket 06). Defaults to a
+                shared, unsubscribed instance for callers that don't care.
+
+        Returns:
+            Task: The claimed task, now `EM_PROGRESSO`, with the caller
+            among its collaborators.
+
+        Raises:
+            NotFoundException: If `task_id` doesn't exist.
+            TaskAlreadyClaimedException: If the task isn't currently
+                `FILA`/`REWORK` — already claimed by another agent, or in
+                some other status entirely.
+        """
+        from_status: TaskStatus | None = None
+        for candidate in (TaskStatus.REWORK, TaskStatus.FILA):
+            result = await db.execute(
+                update(Task)
+                .where(Task.id == task_id, Task.status == candidate)
+                .values(
+                    status=TaskStatus.EM_PROGRESSO, version=Task.version + 1
+                )
+            )
+            if result.rowcount == 1:
+                from_status = candidate
+                break
+
+        if from_status is None:
+            # Avoid a needless import cycle: task_service doesn't import
+            # this module, so importing it here (not at module scope) is
+            # the simplest way to reuse its existing 404 lookup.
+            from app.services.task_service import get_task_or_404
+
+            await get_task_or_404(db, task_id)  # raises if truly missing
+            raise TaskAlreadyClaimedException()
+
+        transition_id = uuid.uuid4()
+        db.add(
+            StatusTransition(
+                id=transition_id,
+                task_id=task_id,
+                from_status=from_status,
+                to_status=TaskStatus.EM_PROGRESSO,
+                actor_id=actor_id,
+            )
+        )
+        await db.flush()
+
+        insert = _insert_ignoring_conflict(db.bind.dialect.name)
+        await db.execute(
+            insert(TaskActor)
+            .values(task_id=task_id, actor_id=actor_id)
+            .on_conflict_do_nothing(index_elements=["task_id", "actor_id"])
+        )
+
+        await event_bus.publish(
+            db,
+            {
+                "event": "status_transition",
+                "task_id": str(task_id),
+                "from_status": from_status.value,
+                "to_status": TaskStatus.EM_PROGRESSO.value,
+                "actor_id": str(actor_id),
+            },
+        )
+
+        await db.commit()
+
+        from app.services.task_service import get_task_or_404
+
+        return await get_task_or_404(db, task_id)
