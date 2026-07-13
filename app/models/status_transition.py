@@ -10,10 +10,10 @@ Copyright (c) 2025 Factory. All rights reserved.
 from datetime import datetime
 import uuid
 
-from sqlalchemy import DDL, DateTime, Enum, ForeignKey, Text, event, func
+from sqlalchemy import DDL, DateTime, ForeignKey, Text, event, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db import Base
+from app.db import Base, pg_enum
 from app.models.task import TaskStatus
 
 
@@ -34,10 +34,12 @@ class StatusTransition(Base):
         ForeignKey("task.id"), nullable=False, index=True
     )
     from_status: Mapped[TaskStatus] = mapped_column(
-        Enum(TaskStatus, name="task_status", native_enum=True), nullable=False
+        pg_enum(TaskStatus, name="task_status", native_enum=True),
+        nullable=False,
     )
     to_status: Mapped[TaskStatus] = mapped_column(
-        Enum(TaskStatus, name="task_status", native_enum=True), nullable=False
+        pg_enum(TaskStatus, name="task_status", native_enum=True),
+        nullable=False,
     )
     actor_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("actor.id"), nullable=False
@@ -57,6 +59,13 @@ class StatusTransition(Base):
 # `alembic upgrade head` (production/CI) or `Base.metadata.create_all`
 # (this repo's integration-test fixtures) — `execute_if(dialect=...)` keeps
 # it a no-op against the SQLite engine used by the unit-test suite.
+#
+# `%%` (not a single `%`) is deliberate here, unlike the equivalent literal
+# SQL string in the migration (`op.execute("...")`, a plain string sent
+# to Postgres as-is): SQLAlchemy's `DDL` class performs its own `%`-style
+# substitution against a context dict before the string ever reaches
+# Postgres, so `%%` is what actually produces the single literal `%` that
+# plpgsql's `RAISE` format string needs for its one `TG_OP` argument.
 _APPEND_ONLY_FUNCTION = DDL(
     """
     CREATE OR REPLACE FUNCTION status_transition_append_only()

@@ -11,10 +11,10 @@ from datetime import datetime
 import enum
 import uuid
 
-from sqlalchemy import Boolean, DateTime, Enum, String, func
+from sqlalchemy import Boolean, DateTime, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db import Base
+from app.db import Base, pg_enum
 
 
 class ActorType(enum.StrEnum):
@@ -49,14 +49,14 @@ class Actor(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     type: Mapped[ActorType] = mapped_column(
-        Enum(ActorType, name="actor_type", native_enum=True), nullable=False
+        pg_enum(ActorType, name="actor_type", native_enum=True), nullable=False
     )
     name: Mapped[str] = mapped_column(String, nullable=False)
     email: Mapped[str | None] = mapped_column(
         String, nullable=True, unique=True
     )
     role: Mapped[ActorRole] = mapped_column(
-        Enum(ActorRole, name="actor_role", native_enum=True), nullable=False
+        pg_enum(ActorRole, name="actor_role", native_enum=True), nullable=False
     )
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     password_hash: Mapped[str | None] = mapped_column(String, nullable=True)

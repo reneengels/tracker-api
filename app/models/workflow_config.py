@@ -7,10 +7,10 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
-from sqlalchemy import Enum, Integer
+from sqlalchemy import Integer
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db import Base
+from app.db import Base, pg_enum
 from app.models.task import TaskStatus
 
 
@@ -30,7 +30,7 @@ class WorkflowConfig(Base):
     __tablename__ = "workflow_config"
 
     status: Mapped[TaskStatus] = mapped_column(
-        Enum(TaskStatus, name="task_status", native_enum=True),
+        pg_enum(TaskStatus, name="task_status", native_enum=True),
         primary_key=True,
     )
     wip_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
