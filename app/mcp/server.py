@@ -14,11 +14,13 @@ from sqlalchemy import case, select
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 
-from app.core import TaskAlreadyClaimedException
+from app.core import InvalidTransitionException, TaskAlreadyClaimedException
 from app.db import async_session_factory
 from app.mcp.auth import AgentTokenAuthMiddleware
-from app.models import Task, TaskPriority, TaskStatus
+from app.models import CodeArtifactKind, Task, TaskPriority, TaskStatus
 from app.schemas.api.task import TaskDetailResponse
+from app.services.code_artifact_service import create_code_artifact
+from app.services.comment_service import create_comment
 from app.services.task_service import get_task_or_404
 from app.services.transition_service import TransitionService
 
@@ -155,11 +157,116 @@ async def get_task_detail(ctx: Context, task_id: str) -> dict:
         return TaskDetailResponse.model_validate(task).model_dump(mode="json")
 
 
-# Raising `TaskAlreadyClaimedException`/`ForbiddenToolError` inside a tool
-# is already caught by FastMCP's own tool-call dispatch and turned into an
-# `isError=True` result — no extra handler needed for those. This alias
-# just documents that both exception types are expected/handled, not bugs.
-_EXPECTED_TOOL_ERRORS = (TaskAlreadyClaimedException, ForbiddenToolError)
+@mcp.tool()
+async def add_comment(ctx: Context, task_id: str, body: str) -> dict:
+    """
+    Add a progress comment to a task's thread, attributed to the calling
+    agent's identity (ticket 08 — docs/03-colaboracao-agentes-mcp.md §4
+    "Comentar").
+
+    Args:
+        task_id: UUID of the task to comment on.
+        body: Comment text.
+
+    Returns:
+        dict: The created comment's `id`, `body`, `created_at`.
+    """
+    actor_id = _authorize(ctx, "add_comment")
+    async with async_session_factory() as db:
+        task = await get_task_or_404(db, uuid.UUID(task_id))
+        comment = await create_comment(db, task, actor_id, body)
+        return {
+            "id": str(comment.id),
+            "body": comment.body,
+            "created_at": comment.created_at.isoformat(),
+        }
+
+
+@mcp.tool()
+async def attach_code_artifact(
+    ctx: Context, task_id: str, kind: str, url: str, label: str
+) -> dict:
+    """
+    Attach a PR/branch/commit reference to a task (ticket 08). A task may
+    have any number of these — a 1:N collection, never a single link.
+
+    Args:
+        task_id: UUID of the task to attach the artifact to.
+        kind: One of `"PR"`, `"BRANCH"`, `"COMMIT"`.
+        url: The reference's URL.
+        label: A short human-readable label for the reference.
+
+    Returns:
+        dict: The created artifact's `id`, `kind`, `url`, `label`.
+    """
+    actor_id = _authorize(ctx, "attach_code_artifact")
+    async with async_session_factory() as db:
+        task = await get_task_or_404(db, uuid.UUID(task_id))
+        artifact = await create_code_artifact(
+            db, task, CodeArtifactKind(kind), url, label, actor_id
+        )
+        return {
+            "id": str(artifact.id),
+            "kind": artifact.kind.value,
+            "url": artifact.url,
+            "label": artifact.label,
+        }
+
+
+@mcp.tool()
+async def move_status(
+    ctx: Context, task_id: str, to_status: str, reason: str | None = None
+) -> dict:
+    """
+    Move a task to a new status via `TransitionService.transition` — the
+    same general write-port REST uses (ticket 08). Covers moving to
+    Review Agêntico when development is done, and, from Review Agêntico,
+    both the approve (→ Review Humano) and reject (→ Em Progresso,
+    without counting as formal Rework) decisions — whichever agent
+    identity calls it, for any status the flow graph allows from the
+    task's current one.
+
+    Not enforced here: preventing an agent from approving its own gate
+    within the human verification chain — that barrier is ticket 09's
+    job (barreira dupla), deliberately out of scope for this ticket.
+
+    Args:
+        task_id: UUID of the task to move.
+        to_status: Destination status (e.g. `"REVIEW_AGENTICO"`).
+        reason: Optional free-text reason, persisted on the transition
+            (and, if the destination is Rework, also as a linked comment
+            — existing `TransitionService` behavior, unchanged here).
+
+    Returns:
+        dict: The task's `id`, `task_key`, updated `status`.
+
+    Raises:
+        ForbiddenToolError: If the token's scope doesn't permit this tool.
+        InvalidTransitionException: If `to_status` isn't a legal move
+            from the task's current status.
+    """
+    actor_id = _authorize(ctx, "move_status")
+    async with async_session_factory() as db:
+        task = await get_task_or_404(db, uuid.UUID(task_id))
+        updated = await TransitionService.transition(
+            db, task, TaskStatus(to_status), actor_id, reason
+        )
+        return {
+            "id": str(updated.id),
+            "task_key": updated.task_key,
+            "status": updated.status.value,
+        }
+
+
+# Raising any of these inside a tool is already caught by FastMCP's own
+# tool-call dispatch and turned into an `isError=True` result — no extra
+# handler needed. This alias just documents that these are expected/
+# handled, not bugs.
+_EXPECTED_TOOL_ERRORS = (
+    TaskAlreadyClaimedException,
+    ForbiddenToolError,
+    InvalidTransitionException,
+)
 
 
 def build_app() -> Starlette:
