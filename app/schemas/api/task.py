@@ -121,6 +121,20 @@ class TaskLite(BaseModel):
     status: TaskStatus
 
 
+class LabelLite(BaseModel):
+    """
+    Minimal projection of a `Label` for embedding in a task response —
+    enough to render a label chip (docs/tickets/visao-lista.md req.1).
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    dimension: str
+    color: str
+
+
 class TaskResponse(BaseModel):
     """Full task representation returned by the API."""
 
@@ -147,6 +161,7 @@ class TaskResponse(BaseModel):
     updated_at: datetime
     collaborators: list[ActorLite]
     blocked_by: list[TaskLite]
+    labels: list[LabelLite]
 
 
 class CommentResponse(BaseModel):
@@ -196,3 +211,14 @@ class TaskDetailResponse(TaskResponse):
     comments: list[CommentResponse]
     transitions: list[StatusTransitionResponse]
     code_artifacts: list[CodeArtifactResponse]
+
+
+class TaskSearchResponse(BaseModel):
+    """
+    A page of the List View's cursor-paginated, filtered task stream
+    (ticket 10) — flat and ordered by priority; client-side grouping by
+    status + secondary priority sort happens over the accumulated pages.
+    """
+
+    tasks: list[TaskResponse]
+    next_cursor: str | None

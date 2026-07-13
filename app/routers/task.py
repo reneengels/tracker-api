@@ -7,12 +7,14 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Query, status
 
 from app.db import DbSessionDep
 from app.dependecies import CurrentActorDep, EventBusDep
+from app.models import TaskPriority, TaskType
 from app.schemas.api import (
     CommentCreateRequest,
     CommentResponse,
@@ -22,6 +24,7 @@ from app.schemas.api import (
     TaskDependencyCreateRequest,
     TaskDetailResponse,
     TaskResponse,
+    TaskSearchResponse,
     TaskTransitionRequest,
     TaskUpdateRequest,
 )
@@ -32,6 +35,7 @@ from app.services.task_service import (
     create_task,
     get_task_or_404,
     list_tasks,
+    search_tasks,
     update_task_fields,
 )
 from app.services.transition_service import TransitionService
@@ -87,6 +91,70 @@ async def list_tasks_endpoint(
     tasks = await list_tasks(db)
     return SuccessResponse(
         data=[TaskResponse.model_validate(task) for task in tasks]
+    )
+
+
+@router.get("/search", response_model=SuccessResponse[TaskSearchResponse])
+async def search_tasks_endpoint(
+    db: DbSessionDep,
+    _actor: CurrentActorDep,
+    collaborator_id: Annotated[list[str] | None, Query()] = None,
+    priority: Annotated[list[TaskPriority] | None, Query()] = None,
+    type: TaskType | None = None,
+    label_id: Annotated[list[UUID] | None, Query()] = None,
+    project_epico_label_id: UUID | None = None,
+    tags: Annotated[list[str] | None, Query()] = None,
+    q: str | None = None,
+    cursor: str | None = None,
+    limit: int = 30,
+) -> SuccessResponse[TaskSearchResponse]:
+    """
+    Filtered, cursor-paginated task search for the List View (ticket 10).
+
+    Registered before `GET /{task_id}` so `/tasks/search` isn't shadowed
+    by the dynamic path segment. See `search_tasks` (task_service.py) for
+    the full filter/ordering/cursor semantics — this endpoint is a thin
+    query-param passthrough.
+
+    Args:
+        db: Request-scoped async database session.
+        _actor: Authenticated actor (session-validation gate).
+        collaborator_id: Repeatable; actor ids OR'd together, plus the
+            special value `unassigned`.
+        priority: Repeatable; OR'd together.
+        type: A single `TaskType`.
+        label_id: Repeatable; label ids OR'd together (general filter).
+        project_epico_label_id: A single label id (separate, single-
+            select filter distinct from `label_id`).
+        tags: Repeatable; OR'd together.
+        q: Free-text match against title/description/task_key.
+        cursor: Omit for the first page.
+        limit: Page size, default 30.
+
+    Returns:
+        SuccessResponse[TaskSearchResponse]: The page of tasks (priority
+        order) and the cursor for the next page.
+
+    Raises:
+        ValidationException: If `cursor` is malformed.
+    """
+    tasks, next_cursor = await search_tasks(
+        db,
+        collaborator_ids=collaborator_id,
+        priorities=priority,
+        task_type=type,
+        label_ids=label_id,
+        project_epico_label_id=project_epico_label_id,
+        tags=tags,
+        q=q,
+        cursor=cursor,
+        limit=limit,
+    )
+    return SuccessResponse(
+        data=TaskSearchResponse(
+            tasks=[TaskResponse.model_validate(task) for task in tasks],
+            next_cursor=next_cursor,
+        )
     )
 
 

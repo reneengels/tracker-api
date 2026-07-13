@@ -204,3 +204,10 @@ class Task(Base):
         viewonly=True,
         order_by="CodeArtifact.created_at",
     )
+    labels: Mapped[list["Label"]] = relationship(  # noqa: F821, UP037
+        "Label",
+        secondary="task_label",
+        lazy="selectin",
+        viewonly=True,
+        order_by="Label.name",
+    )

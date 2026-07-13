@@ -7,15 +7,37 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
+import base64
 from typing import Any
 import uuid
 
-from sqlalchemy import select, text, update
+from sqlalchemy import (
+    String,
+    and_,
+    case,
+    cast,
+    exists,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core import NotFoundException, OptimisticLockException
-from app.models import DemandSource, Task
+from app.core import (
+    NotFoundException,
+    OptimisticLockException,
+    ValidationException,
+)
+from app.models import (
+    DemandSource,
+    Task,
+    TaskActor,
+    TaskLabel,
+    TaskPriority,
+    TaskType,
+)
 
 # `Task.blocked_by` is a self-referential many-to-many relationship
 # (secondary="task_dependency"); its declarative `lazy="selectin"` mapper
@@ -27,9 +49,55 @@ from app.models import DemandSource, Task
 _TASK_EAGER_OPTIONS = (
     selectinload(Task.collaborators),
     selectinload(Task.blocked_by),
+    selectinload(Task.labels),
 )
 
 TASK_KEY_SEQUENCE = "task_key_seq"
+
+# Mirrors app/mcp/server.py's `_PRIORITY_ORDER` CASE expression exactly
+# (not imported from there to avoid a circular import — mcp/server.py
+# already imports from this module). `TaskPriority` is a plain `StrEnum`
+# with no inherent numeric order, so an explicit ordinal is needed for
+# the List View's priority-ordered cursor (ticket 10).
+_PRIORITY_ORDINALS: dict[TaskPriority, int] = {
+    TaskPriority.URGENT: 0,
+    TaskPriority.HIGH: 1,
+    TaskPriority.NORMAL: 2,
+    TaskPriority.LOW: 3,
+}
+_PRIORITY_ORDER = case(
+    (Task.priority == TaskPriority.URGENT, 0),
+    (Task.priority == TaskPriority.HIGH, 1),
+    (Task.priority == TaskPriority.NORMAL, 2),
+    (Task.priority == TaskPriority.LOW, 3),
+    else_=4,
+)
+
+
+def _encode_cursor(priority_ordinal: int, task_id: uuid.UUID) -> str:
+    """Opaque keyset cursor: the last row's (priority_ordinal, id)."""
+    raw = f"{priority_ordinal}:{task_id}"
+    return base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[int, uuid.UUID]:
+    """
+    Args:
+        cursor: An opaque cursor previously returned by this function's
+            encoder.
+
+    Returns:
+        tuple[int, uuid.UUID]: The decoded (priority_ordinal, task_id).
+
+    Raises:
+        ValidationException: If the cursor is malformed.
+    """
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode()).decode()
+        ordinal_str, id_str = raw.split(":", 1)
+        return int(ordinal_str), uuid.UUID(id_str)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValidationException("Cursor inválido.") from exc
 
 
 def format_task_key(sequence_value: int) -> str:
@@ -174,3 +242,141 @@ async def update_task_fields(
 
     await db.commit()
     return await get_task_or_404(db, task_id)
+
+
+async def search_tasks(
+    db: AsyncSession,
+    *,
+    collaborator_ids: list[str] | None = None,
+    priorities: list[TaskPriority] | None = None,
+    task_type: TaskType | None = None,
+    label_ids: list[uuid.UUID] | None = None,
+    project_epico_label_id: uuid.UUID | None = None,
+    tags: list[str] | None = None,
+    q: str | None = None,
+    cursor: str | None = None,
+    limit: int = 30,
+) -> tuple[list[Task], str | None]:
+    """
+    Filtered, cursor-paginated task search for the List View (ticket 10).
+
+    Every filter dimension combines with AND; multiple values within one
+    dimension combine with OR (docs/tickets/visao-lista.md req.4). The
+    result is a flat stream ordered by priority globally — grouping by
+    status and secondary priority-sort within each group are resolved
+    client-side over the accumulated pages, not here.
+
+    Args:
+        db: Request-scoped async database session.
+        collaborator_ids: Actor ids to match against `TASK_ACTOR`, OR'd
+            together. The literal value `"unassigned"` (in place of a
+            real actor id) matches tasks with zero collaborators; it can
+            combine with real ids in the same call.
+        priorities: `TaskPriority` values, OR'd together.
+        task_type: A single `TaskType` value.
+        label_ids: Label ids to match (any dimension), OR'd together —
+            the general "labels" filter.
+        project_epico_label_id: A single label id — a separate,
+            single-select filter distinct from `label_ids`, per the
+            ticket's explicit "projeto_epico (única)" vs. "labels (multi,
+            OR)" distinction.
+        tags: Values to match against `Task.tags` (the closed-enum string
+            array already on the task, unrelated to `Label`), OR'd
+            together.
+        q: Free-text match against `title`, `description`, `task_key`
+            (case-insensitive substring).
+        cursor: An opaque cursor from a previous call's `next_cursor`;
+            omit for the first page.
+        limit: Page size.
+
+    Returns:
+        tuple[list[Task], str | None]: The page of tasks (priority
+        order), and the cursor for the next page, or `None` if this was
+        the last page.
+    """
+    query = select(Task).options(*_TASK_EAGER_OPTIONS)
+
+    if collaborator_ids:
+        real_ids = [cid for cid in collaborator_ids if cid != "unassigned"]
+        conditions = []
+        if real_ids:
+            conditions.append(
+                Task.id.in_(
+                    select(TaskActor.task_id).where(
+                        TaskActor.actor_id.in_(real_ids)
+                    )
+                )
+            )
+        if "unassigned" in collaborator_ids:
+            conditions.append(
+                ~exists(
+                    select(TaskActor.task_id).where(
+                        TaskActor.task_id == Task.id
+                    )
+                )
+            )
+        query = query.where(or_(*conditions))
+
+    if priorities:
+        query = query.where(Task.priority.in_(priorities))
+
+    if task_type is not None:
+        query = query.where(Task.type == task_type)
+
+    if label_ids:
+        query = query.where(
+            Task.id.in_(
+                select(TaskLabel.task_id).where(
+                    TaskLabel.label_id.in_(label_ids)
+                )
+            )
+        )
+
+    if project_epico_label_id is not None:
+        query = query.where(
+            Task.id.in_(
+                select(TaskLabel.task_id).where(
+                    TaskLabel.label_id == project_epico_label_id
+                )
+            )
+        )
+
+    if tags:
+        # `Task.tags` is a JSON array (no native Postgres ARRAY yet — see
+        # its column comment); a portable substring match on the quoted
+        # element avoids dialect-specific JSON operators, which matters
+        # since this runs against both SQLite (unit tests) and Postgres.
+        query = query.where(
+            or_(*(cast(Task.tags, String).like(f'%"{tag}"%') for tag in tags))
+        )
+
+    if q:
+        pattern = f"%{q}%"
+        query = query.where(
+            or_(
+                Task.title.ilike(pattern),
+                Task.description.ilike(pattern),
+                Task.task_key.ilike(pattern),
+            )
+        )
+
+    if cursor:
+        cursor_ordinal, cursor_id = _decode_cursor(cursor)
+        query = query.where(
+            or_(
+                cursor_ordinal < _PRIORITY_ORDER,
+                and_(cursor_ordinal == _PRIORITY_ORDER, Task.id > cursor_id),
+            )
+        )
+
+    query = query.order_by(_PRIORITY_ORDER, Task.id).limit(limit)
+
+    result = await db.execute(query)
+    tasks = list(result.scalars().all())
+
+    next_cursor = None
+    if len(tasks) == limit:
+        last = tasks[-1]
+        next_cursor = _encode_cursor(_PRIORITY_ORDINALS[last.priority], last.id)
+
+    return tasks, next_cursor

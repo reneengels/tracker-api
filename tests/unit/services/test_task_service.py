@@ -17,12 +17,19 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.core import NotFoundException, OptimisticLockException
+from app.core import (
+    NotFoundException,
+    OptimisticLockException,
+    ValidationException,
+)
 from app.db import Base
-from app.models import Task
+from app.models import Task, TaskPriority
 from app.services.task_service import (
+    _decode_cursor,
+    _encode_cursor,
     format_task_key,
     get_task_or_404,
+    search_tasks,
     update_task_fields,
 )
 
@@ -155,3 +162,68 @@ class TestUpdateTaskFields:
 
         assert updated.return_count == 3
         assert updated.status == task.status
+
+
+class TestCursorEncoding:
+    """Ticket 10: opaque keyset cursor round-trip."""
+
+    def test_round_trip(self) -> None:
+        """Encoding then decoding returns the original (ordinal, id)."""
+        task_id = uuid.uuid4()
+        cursor = _encode_cursor(1, task_id)
+
+        ordinal, decoded_id = _decode_cursor(cursor)
+
+        assert ordinal == 1
+        assert decoded_id == task_id
+
+    def test_malformed_cursor_raises_validation_exception(self) -> None:
+        """Garbage input is a 4xx-worthy error, not a 500."""
+        with pytest.raises(ValidationException):
+            _decode_cursor("not-base64-and-not-valid")
+
+
+class TestSearchTasks:
+    """Ticket 10: filtering/ordering logic exercised at SQLite speed."""
+
+    async def _seed(
+        self, db_session: AsyncSession, task_key: str, priority: TaskPriority
+    ) -> Task:
+        task = Task(task_key=task_key, title=task_key, priority=priority)
+        db_session.add(task)
+        await db_session.commit()
+        await db_session.refresh(task)
+        return task
+
+    async def test_orders_by_priority_globally(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Results are ordered URGENT → HIGH → NORMAL → LOW, not by
+        creation order or any other column."""
+        await self._seed(db_session, "FAC-L", TaskPriority.LOW)
+        await self._seed(db_session, "FAC-U", TaskPriority.URGENT)
+        await self._seed(db_session, "FAC-N", TaskPriority.NORMAL)
+
+        tasks, next_cursor = await search_tasks(db_session, limit=10)
+
+        assert [t.task_key for t in tasks] == ["FAC-U", "FAC-N", "FAC-L"]
+        assert next_cursor is None
+
+    async def test_pagination_returns_cursor_when_more_remain(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A full page returns a cursor; the last partial page returns
+        `None`, signaling no further pages."""
+        for i in range(3):
+            await self._seed(db_session, f"FAC-{i}", TaskPriority.NORMAL)
+
+        tasks, next_cursor = await search_tasks(db_session, limit=2)
+
+        assert len(tasks) == 2
+        assert next_cursor is not None
+
+        rest, final_cursor = await search_tasks(
+            db_session, limit=2, cursor=next_cursor
+        )
+        assert len(rest) == 1
+        assert final_cursor is None
