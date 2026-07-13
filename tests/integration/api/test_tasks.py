@@ -17,11 +17,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token
 from app.db import Base, async_session_factory, engine, get_db_session
+from app.dependecies import get_notification_sender
 from app.main import app
 from app.models import (
     Actor,
     ActorRole,
     ActorType,
+    NotificationConfig,
     StatusTransition,
     Task,
     TaskStatus,
@@ -1259,3 +1261,59 @@ class TestCreateComment:
         )
 
         assert response.status_code == 404
+
+
+class _FakeNotificationSender:
+    """Records every attempted delivery instead of hitting real network."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def send(self, url: str, payload: dict) -> None:
+        self.calls.append((url, payload))
+
+
+class TestCreateTaskNotifiesTriagemArrival:
+    """Ticket 13: task creation always lands in Triagem, which is itself
+    an "arrived for evaluation" event — verified end-to-end through the
+    real `POST /tasks` endpoint, not just the service layer directly."""
+
+    async def test_creating_a_task_notifies(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """POST /tasks triggers the Triagem-arrival notification for real."""
+        real_db_session.add(
+            NotificationConfig(
+                id=1,
+                webhook_url="https://hooks.example.com/webhook",
+                webhook_enabled=True,
+                queue_low_threshold=None,
+                network_egress_enabled=True,
+            )
+        )
+        await real_db_session.commit()
+        token = await _seed_actor_and_token(real_db_session)
+        sender = _FakeNotificationSender()
+
+        def _db_override() -> Generator[AsyncSession]:
+            yield real_db_session
+
+        app.dependency_overrides[get_db_session] = _db_override
+        app.dependency_overrides[get_notification_sender] = lambda: sender
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                response = await client.post(
+                    "/tasks",
+                    json={"title": "Nova demanda"},
+                    headers=_auth_headers(token),
+                )
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+            app.dependency_overrides.pop(get_notification_sender, None)
+
+        assert response.status_code == 201
+        assert len(sender.calls) == 1
+        assert "Triagem" in sender.calls[0][1]["text"]

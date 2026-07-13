@@ -34,12 +34,34 @@ from app.models import (
 )
 from app.services.collaborator_service import _insert_ignoring_conflict
 from app.services.event_bus import EventBus, InMemoryEventBus
+from app.services.notification_service import (
+    HttpNotificationSender,
+    NotificationSender,
+    get_effective_notification_config,
+    notify_evaluation_arrived,
+    notify_queue_low,
+    notify_rework,
+)
 
 # Shared no-op-in-practice default for callers that don't care about
 # real-time fan-out (most existing tests) — no one subscribes to this
 # instance, so it's inert. Callers that DO care (the router, and
 # ticket-06 tests asserting on published events) pass their own bus.
 _DEFAULT_EVENT_BUS = InMemoryEventBus()
+
+# Local default sender (ticket 13) — mirrors `_DEFAULT_EVENT_BUS`'s
+# pattern exactly: a real implementation by default, swappable per call
+# for tests that want to assert on attempted deliveries without hitting
+# real network.
+_DEFAULT_NOTIFICATION_SENDER = HttpNotificationSender()
+
+# PT-BR stage label for the "arrived for evaluation" notification —
+# only Review Humano/QA go through TransitionService (Triagem arrivals
+# are task creation, handled in task_service.create_task instead).
+_EVALUATION_STAGE_LABELS: dict[TaskStatus, str] = {
+    TaskStatus.REVIEW_HUMANO: "Review Humano",
+    TaskStatus.QA: "QA",
+}
 
 # The full legal transition graph for the 10-status Scrumban flow
 # (docs/02-workflow-scrumban.md §3). Ticket 02 implemented graph validation
@@ -192,6 +214,48 @@ class TransitionService:
                     f"no limite de WIP ({current_count}/{config.wip_limit})."
                 )
 
+    @staticmethod
+    async def _count_fila(db: AsyncSession) -> int:
+        """Current count of `FILA` tasks (ticket 13's queue-low check)."""
+        result = await db.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.status == TaskStatus.FILA)
+        )
+        return result.scalar_one()
+
+    @classmethod
+    async def _notify_if_queue_crossed_low(
+        cls,
+        db: AsyncSession,
+        count_before: int,
+        notification_sender: NotificationSender,
+    ) -> None:
+        """
+        Fire the queue-low notification only on the actual crossing —
+        `count_before` was `>= threshold` and the post-departure count
+        (`count_before - 1`, since exactly one task just left `FILA`) is
+        `< threshold` — never on every subsequent departure while
+        already below it (that would spam the same meeting signal
+        repeatedly). No-ops if no threshold is configured.
+
+        Args:
+            db: Request-scoped async database session.
+            count_before: The `FILA` count as it was immediately before
+                this specific task's departure.
+            notification_sender: Delivery mechanism for the notification.
+        """
+        config = await get_effective_notification_config(db)
+        threshold = config.queue_low_threshold
+        if threshold is None:
+            return
+
+        count_after = count_before - 1
+        if count_before >= threshold and count_after < threshold:
+            await notify_queue_low(
+                db, count_after, threshold, notification_sender
+            )
+
     @classmethod
     async def transition(
         cls,
@@ -201,6 +265,7 @@ class TransitionService:
         actor_id: uuid.UUID,
         reason: str | None = None,
         event_bus: EventBus = _DEFAULT_EVENT_BUS,
+        notification_sender: NotificationSender = _DEFAULT_NOTIFICATION_SENDER,
     ) -> Task:
         """
         Move a task to a new status, recording the transition and applying
@@ -224,6 +289,9 @@ class TransitionService:
                 `status_transition` event always, and a `comment_created`
                 event too when `reason` is given. Defaults to a shared,
                 unsubscribed instance for callers that don't care.
+            notification_sender: Slack/Teams delivery mechanism (ticket
+                13) for Rework/queue-low/evaluation-arrived notifications.
+                Defaults to a real HTTP sender, swappable in tests.
 
         Returns:
             Task: The task with its updated status and any automation
@@ -256,6 +324,16 @@ class TransitionService:
 
         if from_status == TaskStatus.BACKLOG and to_status == TaskStatus.FILA:
             await cls._check_wip_gate(db)
+
+        # Snapshot the Fila count before this departure, if relevant —
+        # needed to detect an actual threshold crossing after commit
+        # (ticket 13). `None` means "not a Fila departure, skip the
+        # queue-low check entirely."
+        fila_count_before = (
+            await cls._count_fila(db)
+            if from_status == TaskStatus.FILA
+            else None
+        )
 
         transition_id = uuid.uuid4()
         db.add(
@@ -330,6 +408,25 @@ class TransitionService:
 
         await db.commit()
         await db.refresh(task)
+
+        # Notifications fire only after a successful commit — never for
+        # a change that didn't actually persist (ticket 13). A delivery
+        # failure here is swallowed internally by `_send_notification`
+        # and never propagates back to this caller.
+        if is_rework_return:
+            await notify_rework(db, task, reason, notification_sender)
+        if to_status in _EVALUATION_STAGE_LABELS:
+            await notify_evaluation_arrived(
+                db,
+                task,
+                _EVALUATION_STAGE_LABELS[to_status],
+                notification_sender,
+            )
+        if fila_count_before is not None:
+            await cls._notify_if_queue_crossed_low(
+                db, fila_count_before, notification_sender
+            )
+
         return task
 
     @classmethod
@@ -339,6 +436,7 @@ class TransitionService:
         task_id: uuid.UUID,
         actor_id: uuid.UUID,
         event_bus: EventBus = _DEFAULT_EVENT_BUS,
+        notification_sender: NotificationSender = _DEFAULT_NOTIFICATION_SENDER,
     ) -> Task:
         """
         Atomically claim a `FILA`/`REWORK` task for an agent (ticket 07):
@@ -366,6 +464,10 @@ class TransitionService:
             actor_id: The claiming agent's actor id.
             event_bus: Real-time fan-out sink (ticket 06). Defaults to a
                 shared, unsubscribed instance for callers that don't care.
+            notification_sender: Slack/Teams delivery mechanism (ticket
+                13) for the queue-low notification, if claiming from
+                `FILA` crosses the configured threshold. Defaults to a
+                real HTTP sender, swappable in tests.
 
         Returns:
             Task: The claimed task, now `EM_PROGRESSO`, with the caller
@@ -377,6 +479,12 @@ class TransitionService:
                 `FILA`/`REWORK` — already claimed by another agent, or in
                 some other status entirely.
         """
+        # Snapshot the Fila count up front (cheap, and we don't yet know
+        # whether Fila is the candidate that will actually win below) —
+        # only used for the queue-low check if `from_status` turns out
+        # to be `FILA` (ticket 13).
+        fila_count_before = await cls._count_fila(db)
+
         from_status: TaskStatus | None = None
         for candidate in (TaskStatus.REWORK, TaskStatus.FILA):
             result = await db.execute(
@@ -430,6 +538,11 @@ class TransitionService:
         )
 
         await db.commit()
+
+        if from_status == TaskStatus.FILA:
+            await cls._notify_if_queue_crossed_low(
+                db, fila_count_before, notification_sender
+            )
 
         from app.services.task_service import get_task_or_404
 

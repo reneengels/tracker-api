@@ -18,7 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token
 from app.db import Base, async_session_factory, engine, get_db_session
 from app.main import app
-from app.models import Actor, ActorRole, ActorType, TaskStatus, WorkflowConfig
+from app.models import (
+    Actor,
+    ActorRole,
+    ActorType,
+    NotificationConfig,
+    TaskStatus,
+    WorkflowConfig,
+)
 
 
 @pytest.fixture
@@ -34,6 +41,10 @@ async def real_db_session() -> AsyncGenerator[AsyncSession]:
         seed_session.add_all(
             WorkflowConfig(status=status) for status in TaskStatus
         )
+        # `create_all()` is schema-only — it doesn't run the migration's
+        # data seed, so the notification_config singleton row (normally
+        # guaranteed by migration `11f8857895da`) needs seeding here too.
+        seed_session.add(NotificationConfig(id=1))
         await seed_session.commit()
 
     async with async_session_factory() as session:
@@ -182,6 +193,24 @@ class TestRbacRejection:
         assert list_response.status_code == 403
         assert create_response.status_code == 403
 
+    async def test_non_admin_cannot_change_notification_config(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """A Dev role gets 403 reading or writing notification config."""
+        _, token = await _seed_actor_and_token(real_db_session, ActorRole.DEV)
+
+        get_response = await client.get(
+            "/admin/notification-config", headers=_auth_headers(token)
+        )
+        update_response = await client.patch(
+            "/admin/notification-config",
+            json={"webhook_enabled": True},
+            headers=_auth_headers(token),
+        )
+
+        assert get_response.status_code == 403
+        assert update_response.status_code == 403
+
 
 class TestAdminUsers:
     """Admin-driven user/role management."""
@@ -311,6 +340,60 @@ class TestAdminWorkflowConfig:
         )
         assert unset_response.status_code == 200
         assert unset_response.json()["data"]["wip_limit"] is None
+
+
+class TestAdminNotificationConfig:
+    """Admin-driven Slack/Teams notification settings (ticket 13)."""
+
+    async def test_admin_reads_defaults_then_persists_changes(
+        self, client: AsyncClient, real_db_session: AsyncSession
+    ) -> None:
+        """Defaults come back first, then a partial update persists and
+        a second partial update doesn't clobber untouched fields."""
+        _, admin_token = await _seed_actor_and_token(
+            real_db_session, ActorRole.ADMIN
+        )
+
+        get_response = await client.get(
+            "/admin/notification-config", headers=_auth_headers(admin_token)
+        )
+        assert get_response.status_code == 200
+        assert get_response.json()["data"] == {
+            "webhook_url": None,
+            "webhook_enabled": False,
+            "queue_low_threshold": None,
+            "network_egress_enabled": True,
+        }
+
+        update_response = await client.patch(
+            "/admin/notification-config",
+            json={
+                "webhook_url": "https://hooks.example.com/webhook",
+                "webhook_enabled": True,
+                "queue_low_threshold": 3,
+            },
+            headers=_auth_headers(admin_token),
+        )
+        assert update_response.status_code == 200
+        assert update_response.json()["data"] == {
+            "webhook_url": "https://hooks.example.com/webhook",
+            "webhook_enabled": True,
+            "queue_low_threshold": 3,
+            "network_egress_enabled": True,  # untouched — not in the payload
+        }
+
+        # Setting network_egress_enabled=False (air-gapped) while
+        # leaving the other fields alone doesn't clear them.
+        toggle_response = await client.patch(
+            "/admin/notification-config",
+            json={"network_egress_enabled": False},
+            headers=_auth_headers(admin_token),
+        )
+        assert toggle_response.status_code == 200
+        data = toggle_response.json()["data"]
+        assert data["network_egress_enabled"] is False
+        assert data["webhook_enabled"] is True
+        assert data["webhook_url"] == "https://hooks.example.com/webhook"
 
 
 class TestAdminAgentTokens:

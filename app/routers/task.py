@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import APIRouter, Query, status
 
 from app.db import DbSessionDep
-from app.dependecies import CurrentActorDep, EventBusDep
+from app.dependecies import CurrentActorDep, EventBusDep, NotificationSenderDep
 from app.models import TaskPriority, TaskType
 from app.schemas.api import (
     CommentCreateRequest,
@@ -52,6 +52,7 @@ async def create_task_endpoint(
     payload: TaskCreateRequest,
     db: DbSessionDep,
     _actor: CurrentActorDep,
+    notification_sender: NotificationSenderDep,
 ) -> SuccessResponse[TaskResponse]:
     """
     Create a task with the minimal title/description fields.
@@ -63,11 +64,20 @@ async def create_task_endpoint(
         db: Request-scoped async database session.
         _actor: Authenticated actor (session-validation gate; any
             authenticated actor may create a task in the MVP).
+        notification_sender: Slack/Teams delivery mechanism (ticket 13)
+            for the "arrived for evaluation" notification every new
+            Triagem task triggers. Defaults to a real HTTP sender,
+            overridable in tests.
 
     Returns:
         SuccessResponse[TaskResponse]: The newly created task.
     """
-    task = await create_task(db, payload.title, payload.description)
+    task = await create_task(
+        db,
+        payload.title,
+        payload.description,
+        notification_sender=notification_sender,
+    )
     return SuccessResponse(
         message="Task created", data=TaskResponse.model_validate(task)
     )
