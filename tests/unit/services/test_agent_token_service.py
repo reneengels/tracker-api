@@ -59,7 +59,7 @@ class TestCreateAgentToken:
         actor = await _seed_agent_actor(db_session)
         scope = ["list_backlog", "claim_task"]
 
-        raw_token = await create_agent_token(db_session, actor.id, scope)
+        raw_token, _ = await create_agent_token(db_session, actor.id, scope)
 
         resolved = await resolve_agent_token(db_session, raw_token)
         assert resolved is not None
@@ -72,7 +72,7 @@ class TestCreateAgentToken:
     ) -> None:
         """Only the hash is persisted, never the raw token value."""
         actor = await _seed_agent_actor(db_session)
-        raw_token = await create_agent_token(db_session, actor.id, [])
+        raw_token, _ = await create_agent_token(db_session, actor.id, [])
 
         resolved = await resolve_agent_token(db_session, raw_token)
         assert resolved is not None
@@ -93,7 +93,7 @@ class TestResolveAgentToken:
     ) -> None:
         """A token flipped to inactive no longer resolves."""
         actor = await _seed_agent_actor(db_session)
-        raw_token = await create_agent_token(db_session, actor.id, [])
+        raw_token, _ = await create_agent_token(db_session, actor.id, [])
 
         resolved = await resolve_agent_token(db_session, raw_token)
         assert resolved is not None

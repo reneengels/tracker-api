@@ -14,10 +14,10 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 
-from app.core import UnauthorizedException
+from app.core import ForbiddenException, UnauthorizedException
 from app.core.security import InvalidTokenError, TokenType, decode_token
 from app.db import DbSessionDep
-from app.models import Actor
+from app.models import Actor, ActorRole
 from app.services.event_bus import EventBus
 
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -69,6 +69,34 @@ async def get_current_actor(
 
 
 CurrentActorDep = Annotated[Actor, Depends(get_current_actor)]
+
+
+def require_admin(actor: CurrentActorDep) -> Actor:
+    """
+    Enforce Admin-only access (ticket 12's RBAC coarse restriction).
+
+    The first ticket to restrict *which* roles may call *which*
+    endpoints — everything before this only validated that a session
+    exists, not what its role permits. Field edits and status
+    transitions remain open to any authenticated human role; only the
+    admin surfaces (users, labels, WIP limits, agent tokens) gate on
+    this.
+
+    Args:
+        actor: The already session-validated actor (`CurrentActorDep`).
+
+    Returns:
+        Actor: The same actor, now proven to hold the Admin role.
+
+    Raises:
+        ForbiddenException: If the actor's role isn't `Admin`.
+    """
+    if actor.role != ActorRole.ADMIN:
+        raise ForbiddenException("Admin role required")
+    return actor
+
+
+RequireAdminDep = Annotated[Actor, Depends(require_admin)]
 
 
 def get_event_bus(request: Request) -> EventBus:
