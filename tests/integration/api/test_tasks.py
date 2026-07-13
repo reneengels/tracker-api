@@ -44,6 +44,16 @@ async def real_db_session() -> AsyncGenerator[AsyncSession]:
     except (OperationalError, OSError) as exc:
         pytest.skip(f"Postgres not reachable, skipping: {exc}")
 
+    # `create_all` builds schema only — it doesn't run the data migration
+    # that seeds `workflow_config` in real deployments, so this fixture
+    # mirrors that seed (10 rows, one per status, wip_limit=NULL) to keep
+    # the WIP-gate tests below meaningful.
+    async with async_session_factory() as seed_session:
+        seed_session.add_all(
+            WorkflowConfig(status=status) for status in TaskStatus
+        )
+        await seed_session.commit()
+
     async with async_session_factory() as session:
         yield session
         await session.rollback()

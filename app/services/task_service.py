@@ -12,9 +12,22 @@ import uuid
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core import NotFoundException, OptimisticLockException
 from app.models import Task
+
+# `Task.blocked_by` is a self-referential many-to-many relationship
+# (secondary="task_dependency"); its declarative `lazy="selectin"` mapper
+# default silently fails to apply under real async Postgres (it works
+# under SQLite, which hid this until Postgres was actually available to
+# test against) — accessing it then raises MissingGreenlet during
+# serialization. Explicit eager-load options make every Task-returning
+# query correct regardless of that mapper-level quirk.
+_TASK_EAGER_OPTIONS = (
+    selectinload(Task.collaborators),
+    selectinload(Task.blocked_by),
+)
 
 TASK_KEY_SEQUENCE = "task_key_seq"
 
@@ -75,7 +88,9 @@ async def list_tasks(db: AsyncSession) -> list[Task]:
     Returns:
         list[Task]: All tasks. Filtering/pagination arrive in ticket 10.
     """
-    result = await db.execute(select(Task).order_by(Task.created_at))
+    result = await db.execute(
+        select(Task).order_by(Task.created_at).options(*_TASK_EAGER_OPTIONS)
+    )
     return list(result.scalars().all())
 
 
@@ -93,7 +108,9 @@ async def get_task_or_404(db: AsyncSession, task_id: uuid.UUID) -> Task:
     Raises:
         NotFoundException: If no task with that id exists.
     """
-    result = await db.execute(select(Task).where(Task.id == task_id))
+    result = await db.execute(
+        select(Task).where(Task.id == task_id).options(*_TASK_EAGER_OPTIONS)
+    )
     task = result.scalar_one_or_none()
     if task is None:
         raise NotFoundException(f"Task {task_id!s} not found")

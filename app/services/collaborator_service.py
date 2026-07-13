@@ -62,6 +62,9 @@ async def join_task(db: AsyncSession, task: Task, actor_id: uuid.UUID) -> Task:
     )
     await db.execute(stmt)
     await db.commit()
+    # The INSERT above bypasses the ORM relationship, so `task.collaborators`
+    # (already loaded before this call) is stale until explicitly refreshed.
+    await db.refresh(task, attribute_names=["collaborators"])
     return task
 
 
@@ -86,4 +89,6 @@ async def leave_task(db: AsyncSession, task: Task, actor_id: uuid.UUID) -> Task:
         )
     )
     await db.commit()
+    # Same staleness as `join_task` above — refresh before returning.
+    await db.refresh(task, attribute_names=["collaborators"])
     return task
