@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.models import (
     ActorType,
+    CodeArtifactKind,
     DemandSource,
     EstimateUnit,
     ReworkOriginStage,
@@ -41,6 +42,51 @@ class TaskDependencyCreateRequest(BaseModel):
     """The task to register as a blocker of the target task."""
 
     depends_on_task_id: UUID
+
+
+class TaskUpdateRequest(BaseModel):
+    """
+    Partial scalar-field edit, guarded by optimistic lock on `version`.
+
+    `status` is deliberately excluded — status changes must go exclusively
+    through `POST /tasks/{id}/transitions` (docs/04-arquitetura-tecnica.md
+    §9 "nenhuma escrita de task.status acontece fora do TransitionService").
+    `parent_task_id` is also excluded — no UI/logic for it yet (ticket 02).
+
+    Only fields actually present in the request body are applied (see
+    `model_dump(exclude_unset=True)` at the call site) — omitting a field
+    leaves it unchanged, it is not reset to `None`.
+    """
+
+    version: int
+    title: str | None = None
+    description: str | None = None
+    priority: TaskPriority | None = None
+    due_date: date | None = None
+    estimate_value: float | None = None
+    estimate_unit: EstimateUnit | None = None
+    type: TaskType | None = None
+    tags: list[str] | None = None
+    demand_source: DemandSource | None = None
+    return_count: int | None = None
+    rework_origin_stage: ReworkOriginStage | None = None
+    last_return_reason: str | None = None
+
+
+class CommentCreateRequest(BaseModel):
+    """A freestanding comment, not tied to a status transition."""
+
+    body: str
+
+
+class NextStatusResponse(BaseModel):
+    """
+    The flow-graph-derived "suggested next status" shortcut, plus the
+    full set of legal destinations from the task's current status.
+    """
+
+    suggested: TaskStatus | None
+    valid_transitions: list[TaskStatus]
 
 
 class ActorLite(BaseModel):
@@ -99,3 +145,52 @@ class TaskResponse(BaseModel):
     updated_at: datetime
     collaborators: list[ActorLite]
     blocked_by: list[TaskLite]
+
+
+class CommentResponse(BaseModel):
+    """A single comment, with its author embedded (no follow-up lookup)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    body: str
+    author: ActorLite
+    transition_id: UUID | None
+    created_at: datetime
+
+
+class StatusTransitionResponse(BaseModel):
+    """A single row of the task's status history, actor embedded."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    from_status: TaskStatus
+    to_status: TaskStatus
+    actor: ActorLite
+    reason: str | None
+    created_at: datetime
+
+
+class CodeArtifactResponse(BaseModel):
+    """A PR/branch/commit reference (always empty until ticket 08 writes)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    kind: CodeArtifactKind
+    url: str
+    label: str
+    created_by: ActorLite
+    created_at: datetime
+
+
+class TaskDetailResponse(TaskResponse):
+    """
+    Full Detalhe da Tarefa payload: every `TaskResponse` field plus the
+    comment thread, transition history, and code artifacts collection.
+    """
+
+    comments: list[CommentResponse]
+    transitions: list[StatusTransitionResponse]
+    code_artifacts: list[CodeArtifactResponse]

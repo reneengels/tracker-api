@@ -12,11 +12,18 @@ from .base import ErrorResponse, PaginatedResponse, SuccessResponse
 from .health import HealthResponse
 from .task import (
     ActorLite,
+    CodeArtifactResponse,
+    CommentCreateRequest,
+    CommentResponse,
+    NextStatusResponse,
+    StatusTransitionResponse,
     TaskCreateRequest,
     TaskDependencyCreateRequest,
+    TaskDetailResponse,
     TaskLite,
     TaskResponse,
     TaskTransitionRequest,
+    TaskUpdateRequest,
 )
 
 __all__ = [
@@ -28,9 +35,16 @@ __all__ = [
     "TokenResponse",
     "ActorResponse",
     "ActorLite",
+    "CodeArtifactResponse",
+    "CommentCreateRequest",
+    "CommentResponse",
+    "NextStatusResponse",
+    "StatusTransitionResponse",
     "TaskCreateRequest",
     "TaskDependencyCreateRequest",
+    "TaskDetailResponse",
     "TaskLite",
     "TaskTransitionRequest",
     "TaskResponse",
+    "TaskUpdateRequest",
 ]

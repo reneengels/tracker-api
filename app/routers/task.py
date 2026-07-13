@@ -14,15 +14,26 @@ from fastapi import APIRouter, status
 from app.db import DbSessionDep
 from app.dependecies import CurrentActorDep
 from app.schemas.api import (
+    CommentCreateRequest,
+    CommentResponse,
+    NextStatusResponse,
     SuccessResponse,
     TaskCreateRequest,
     TaskDependencyCreateRequest,
+    TaskDetailResponse,
     TaskResponse,
     TaskTransitionRequest,
+    TaskUpdateRequest,
 )
 from app.services.collaborator_service import join_task, leave_task
+from app.services.comment_service import create_comment
 from app.services.dependency_service import add_dependency, remove_dependency
-from app.services.task_service import create_task, get_task_or_404, list_tasks
+from app.services.task_service import (
+    create_task,
+    get_task_or_404,
+    list_tasks,
+    update_task_fields,
+)
 from app.services.transition_service import TransitionService
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -253,4 +264,139 @@ async def remove_dependency_endpoint(
     return SuccessResponse(
         message="Dependency removed",
         data=TaskResponse.model_validate(updated),
+    )
+
+
+@router.get("/{task_id}", response_model=SuccessResponse[TaskDetailResponse])
+async def get_task_detail_endpoint(
+    task_id: UUID,
+    db: DbSessionDep,
+    _actor: CurrentActorDep,
+) -> SuccessResponse[TaskDetailResponse]:
+    """
+    Full Detalhe da Tarefa payload: fields, comments, transition history,
+    and code artifacts (empty until ticket 08 adds writes).
+
+    Args:
+        task_id: The task to fetch.
+        db: Request-scoped async database session.
+        _actor: Authenticated actor (session-validation gate).
+
+    Returns:
+        SuccessResponse[TaskDetailResponse]: The full task detail.
+
+    Raises:
+        NotFoundException: If `task_id` doesn't exist.
+    """
+    task = await get_task_or_404(db, task_id)
+    return SuccessResponse(data=TaskDetailResponse.model_validate(task))
+
+
+@router.patch("/{task_id}", response_model=SuccessResponse[TaskResponse])
+async def update_task_endpoint(
+    task_id: UUID,
+    payload: TaskUpdateRequest,
+    db: DbSessionDep,
+    _actor: CurrentActorDep,
+) -> SuccessResponse[TaskResponse]:
+    """
+    Edit scalar task fields, guarded by optimistic lock on `version`.
+
+    `status` is never editable here — see `TaskUpdateRequest` docstring.
+
+    Args:
+        task_id: The task being edited.
+        payload: `version` plus any subset of the editable fields.
+        db: Request-scoped async database session.
+        _actor: Authenticated actor (session-validation gate; no
+            per-role restriction yet — every field is freely editable in
+            the MVP, docs/tickets/detalhe-tarefa.md req.1).
+
+    Returns:
+        SuccessResponse[TaskResponse]: The task with its edits applied
+        and `version` incremented.
+
+    Raises:
+        NotFoundException: If `task_id` doesn't exist.
+        OptimisticLockException: If `payload.version` no longer matches
+            the row's current version.
+    """
+    fields = payload.model_dump(exclude_unset=True, exclude={"version"})
+    updated = await update_task_fields(db, task_id, payload.version, fields)
+    return SuccessResponse(
+        message="Task updated", data=TaskResponse.model_validate(updated)
+    )
+
+
+@router.get(
+    "/{task_id}/next-status",
+    response_model=SuccessResponse[NextStatusResponse],
+)
+async def get_next_status_endpoint(
+    task_id: UUID,
+    db: DbSessionDep,
+    _actor: CurrentActorDep,
+) -> SuccessResponse[NextStatusResponse]:
+    """
+    The flow-graph-derived "próximo status sugerido" shortcut, plus every
+    legal destination from the task's current status.
+
+    Args:
+        task_id: The task to compute suggestions for.
+        db: Request-scoped async database session.
+        _actor: Authenticated actor (session-validation gate).
+
+    Returns:
+        SuccessResponse[NextStatusResponse]: The suggestion and the full
+        valid-transitions set, both derived from `TransitionService`'s
+        real graph — never a fixed/static order.
+
+    Raises:
+        NotFoundException: If `task_id` doesn't exist.
+    """
+    task = await get_task_or_404(db, task_id)
+    return SuccessResponse(
+        data=NextStatusResponse(
+            suggested=TransitionService.suggested_next_status(task.status),
+            valid_transitions=TransitionService.valid_transitions(task.status),
+        )
+    )
+
+
+@router.post(
+    "/{task_id}/comments",
+    response_model=SuccessResponse[CommentResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_comment_endpoint(
+    task_id: UUID,
+    payload: CommentCreateRequest,
+    db: DbSessionDep,
+    actor: CurrentActorDep,
+) -> SuccessResponse[CommentResponse]:
+    """
+    Add a freestanding comment to a task's thread.
+
+    A comment linked to a status change (`transition_id` set) is written
+    automatically by `POST /tasks/{task_id}/transitions` instead — this
+    endpoint always creates a comment with `transition_id = null`.
+
+    Args:
+        task_id: The task being commented on.
+        payload: Comment text.
+        db: Request-scoped async database session.
+        actor: The authenticated actor authoring the comment.
+
+    Returns:
+        SuccessResponse[CommentResponse]: The created comment, author
+        embedded — the frontend appends this directly to the thread
+        without refetching the whole task.
+
+    Raises:
+        NotFoundException: If `task_id` doesn't exist.
+    """
+    task = await get_task_or_404(db, task_id)
+    comment = await create_comment(db, task, actor.id, payload.body)
+    return SuccessResponse(
+        message="Comment added", data=CommentResponse.model_validate(comment)
     )

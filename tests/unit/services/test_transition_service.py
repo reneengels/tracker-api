@@ -318,6 +318,37 @@ class TestReworkAutomations:
         assert comment.author_id == actor.id
         assert comment.transition_id == transition.id
 
+    async def test_non_rework_transition_with_reason_also_writes_a_comment(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Ticket 05: the optional comment-on-status-change applies to ANY
+        transition, not just the Rework bounce — but `last_return_reason`
+        stays untouched outside that specific case.
+        """
+        task = await _seed_task(db_session, status=TaskStatus.TRIAGEM)
+        actor = await _seed_actor(db_session)
+
+        updated = await TransitionService.transition(
+            db_session,
+            task,
+            TaskStatus.BACKLOG,
+            actor.id,
+            reason="Specs fechadas com o time de design",
+        )
+
+        assert updated.last_return_reason is None
+        assert updated.return_count == 0
+        transition_result = await db_session.execute(
+            select(StatusTransition).where(StatusTransition.task_id == task.id)
+        )
+        transition = transition_result.scalar_one()
+        comment_result = await db_session.execute(
+            select(Comment).where(Comment.task_id == task.id)
+        )
+        comment = comment_result.scalar_one()
+        assert comment.body == "Specs fechadas com o time de design"
+        assert comment.transition_id == transition.id
+
     async def test_no_reason_means_no_comment(
         self, db_session: AsyncSession
     ) -> None:
@@ -365,6 +396,56 @@ class TestReworkAutomations:
         assert not TransitionService.is_valid(
             TaskStatus.EM_PROGRESSO, TaskStatus.QA
         )
+
+
+@pytest.mark.unit
+class TestSuggestedNextStatus:
+    """Ticket 05: the Detalhe da Tarefa "próximo status sugerido" shortcut."""
+
+    @pytest.mark.parametrize(
+        ("current", "expected_suggestion"),
+        [
+            (TaskStatus.TRIAGEM, TaskStatus.BACKLOG),
+            (TaskStatus.BACKLOG, TaskStatus.FILA),
+            (TaskStatus.FILA, TaskStatus.EM_PROGRESSO),
+            (TaskStatus.REWORK, TaskStatus.EM_PROGRESSO),
+            (TaskStatus.EM_PROGRESSO, TaskStatus.REVIEW_AGENTICO),
+            (TaskStatus.REVIEW_AGENTICO, TaskStatus.REVIEW_HUMANO),
+            (TaskStatus.REVIEW_HUMANO, TaskStatus.QA),
+            (TaskStatus.QA, TaskStatus.PRONTO),
+            (TaskStatus.PRONTO, None),
+            (TaskStatus.REJEITADO_CANCELADO, None),
+        ],
+    )
+    def test_suggests_the_forward_approve_edge_never_the_reject_path(
+        self, current: TaskStatus, expected_suggestion: TaskStatus | None
+    ) -> None:
+        """The suggestion is always the "approve" branch, e.g. Review
+        Humano suggests QA, never Rework.
+        """
+        assert (
+            TransitionService.suggested_next_status(current)
+            == expected_suggestion
+        )
+
+    @pytest.mark.parametrize(
+        ("current", "expected"),
+        [
+            (
+                TaskStatus.REVIEW_AGENTICO,
+                [TaskStatus.EM_PROGRESSO, TaskStatus.REVIEW_HUMANO],
+            ),
+            (TaskStatus.REVIEW_HUMANO, [TaskStatus.REWORK, TaskStatus.QA]),
+            (TaskStatus.PRONTO, []),
+        ],
+    )
+    def test_valid_transitions_is_the_full_legal_set_not_just_the_suggestion(
+        self, current: TaskStatus, expected: list[TaskStatus]
+    ) -> None:
+        """`valid_transitions` exposes every legal edge — the free status
+        selector uses this, the shortcut button uses `suggested`.
+        """
+        assert TransitionService.valid_transitions(current) == expected
 
 
 @pytest.mark.unit

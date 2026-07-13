@@ -129,6 +129,30 @@ class InvalidTransitionException(APIException):
         )
 
 
+class OptimisticLockException(APIException):
+    """Exception for a scalar field edit rejected by a stale `Task.version`."""
+
+    def __init__(
+        self,
+        detail: str = (
+            "Esta tarefa foi alterada por outra pessoa. Recarregue para "
+            "ver a versão mais recente."
+        ),
+    ):
+        """
+        Initialize optimistic lock exception.
+
+        Args:
+            detail: PT-BR explanation, shown directly to the user by the
+                client so they know to reload before retrying.
+        """
+        super().__init__(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=detail,
+            error_code="OPTIMISTIC_LOCK_CONFLICT",
+        )
+
+
 # Exception Handlers
 
 

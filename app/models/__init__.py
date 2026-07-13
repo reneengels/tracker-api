@@ -8,6 +8,7 @@ Copyright (c) 2025 Factory. All rights reserved.
 """
 
 from .actor import Actor, ActorRole, ActorType
+from .code_artifact import CodeArtifact, CodeArtifactKind
 from .comment import Comment
 from .status_transition import StatusTransition
 from .task import (
@@ -28,6 +29,8 @@ __all__ = [
     "Actor",
     "ActorRole",
     "ActorType",
+    "CodeArtifact",
+    "CodeArtifactKind",
     "Comment",
     "StatusTransition",
     "Task",
