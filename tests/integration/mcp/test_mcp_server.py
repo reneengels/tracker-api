@@ -31,6 +31,7 @@ from app.models import (
     TaskActor,
     TaskPriority,
     TaskStatus,
+    TaskType,
 )
 from app.services.agent_token_service import create_agent_token
 
@@ -354,3 +355,178 @@ class TestGetTaskDetail:
         assert payload["comments"] == []
         assert payload["transitions"] == []
         assert payload["code_artifacts"] == []
+
+
+class TestAddComment:
+    """Ticket 08: comment tool, attributed to the calling agent."""
+
+    async def test_comment_is_attributed_to_the_calling_agent(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """The comment persists and shows up in the task's detail thread."""
+        actor_id, token = await _seed_agent(
+            real_db_session, scope=["add_comment", "get_task_detail"]
+        )
+        task = await _seed_task(real_db_session, status=TaskStatus.EM_PROGRESSO)
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "add_comment",
+                {"task_id": str(task.id), "body": "Progresso: specs lidas."},
+            )
+            assert result.isError is not True
+
+            detail = await session.call_tool(
+                "get_task_detail", {"task_id": str(task.id)}
+            )
+
+        payload = json.loads(detail.content[0].text)
+        assert len(payload["comments"]) == 1
+        assert payload["comments"][0]["body"] == "Progresso: specs lidas."
+        assert payload["comments"][0]["author"]["id"] == str(actor_id)
+
+
+class TestAttachCodeArtifact:
+    """Ticket 08: code artifacts persist as a real 1:N collection."""
+
+    async def test_multiple_artifacts_persist_and_appear_in_detail(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """Attaching several artifacts keeps all of them, not just the last."""
+        _, token = await _seed_agent(
+            real_db_session,
+            scope=["attach_code_artifact", "get_task_detail"],
+        )
+        task = await _seed_task(real_db_session, status=TaskStatus.EM_PROGRESSO)
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            for kind, url, label in (
+                ("BRANCH", "https://example.com/branch/fac-1", "fac-1"),
+                ("PR", "https://example.com/pr/42", "PR #42"),
+                ("COMMIT", "https://example.com/commit/abc123", "abc123"),
+            ):
+                result = await session.call_tool(
+                    "attach_code_artifact",
+                    {
+                        "task_id": str(task.id),
+                        "kind": kind,
+                        "url": url,
+                        "label": label,
+                    },
+                )
+                assert result.isError is not True
+
+            detail = await session.call_tool(
+                "get_task_detail", {"task_id": str(task.id)}
+            )
+
+        payload = json.loads(detail.content[0].text)
+        artifacts = payload["code_artifacts"]
+        assert len(artifacts) == 3
+        assert {artifact["kind"] for artifact in artifacts} == {
+            "PR",
+            "BRANCH",
+            "COMMIT",
+        }
+
+
+class TestMoveStatus:
+    """Ticket 08: Review Agêntico approve/reject via the general tool."""
+
+    async def test_review_agentico_rejection_does_not_increment_return_count(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """REVIEW_AGENTICO -> EM_PROGRESSO is a cheap bounce, not Rework."""
+        _, token = await _seed_agent(real_db_session, scope=["move_status"])
+        task = await _seed_task(
+            real_db_session, status=TaskStatus.REVIEW_AGENTICO
+        )
+        assert task.return_count == 0
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "move_status",
+                {"task_id": str(task.id), "to_status": "EM_PROGRESSO"},
+            )
+
+        assert result.isError is not True
+        await real_db_session.refresh(task)
+        assert task.status == TaskStatus.EM_PROGRESSO
+        assert task.return_count == 0
+        assert task.type != TaskType.REWORK
+
+    async def test_review_agentico_approval_advances_to_review_humano(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """REVIEW_AGENTICO -> REVIEW_HUMANO is the approve path."""
+        _, token = await _seed_agent(real_db_session, scope=["move_status"])
+        task = await _seed_task(
+            real_db_session, status=TaskStatus.REVIEW_AGENTICO
+        )
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "move_status",
+                {"task_id": str(task.id), "to_status": "REVIEW_HUMANO"},
+            )
+
+        assert result.isError is not True
+        await real_db_session.refresh(task)
+        assert task.status == TaskStatus.REVIEW_HUMANO
+
+    async def test_move_to_review_agentico_when_development_is_done(
+        self, real_db_session: AsyncSession
+    ) -> None:
+        """EM_PROGRESSO -> REVIEW_AGENTICO, the "done developing" move."""
+        _, token = await _seed_agent(real_db_session, scope=["move_status"])
+        task = await _seed_task(real_db_session, status=TaskStatus.EM_PROGRESSO)
+
+        async with (
+            streamablehttp_client(
+                f"{_BASE_URL}/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                httpx_client_factory=_client_factory,
+            ) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            result = await session.call_tool(
+                "move_status",
+                {"task_id": str(task.id), "to_status": "REVIEW_AGENTICO"},
+            )
+
+        assert result.isError is not True
+        await real_db_session.refresh(task)
+        assert task.status == TaskStatus.REVIEW_AGENTICO
