@@ -21,6 +21,8 @@ from app.schemas.api import (
     LabelCreateRequest,
     LabelLite,
     LabelUpdateRequest,
+    NotificationConfigResponse,
+    NotificationConfigUpdateRequest,
     SuccessResponse,
     UserCreateRequest,
     UserResponse,
@@ -34,6 +36,10 @@ from app.services.agent_token_service import (
     revoke_agent_token,
 )
 from app.services.label_service import create_label, list_labels, update_label
+from app.services.notification_config_service import (
+    get_notification_config,
+    update_notification_config,
+)
 from app.services.user_service import create_user, list_users, update_user
 from app.services.workflow_config_service import (
     list_workflow_config,
@@ -269,4 +275,44 @@ async def revoke_agent_token_endpoint(
             active=token.active,
             created_at=token.created_at,
         ),
+    )
+
+
+# --- Notification config (Slack/Teams webhook) -----------------------------
+
+
+@router.get(
+    "/admin/notification-config",
+    response_model=SuccessResponse[NotificationConfigResponse],
+)
+async def get_notification_config_endpoint(
+    db: DbSessionDep, _admin: RequireAdminDep
+) -> SuccessResponse[NotificationConfigResponse]:
+    """Get the current Slack/Teams notification settings. Admin-only."""
+    config = await get_notification_config(db)
+    return SuccessResponse(
+        data=NotificationConfigResponse.model_validate(config)
+    )
+
+
+@router.patch(
+    "/admin/notification-config",
+    response_model=SuccessResponse[NotificationConfigResponse],
+)
+async def update_notification_config_endpoint(
+    payload: NotificationConfigUpdateRequest,
+    db: DbSessionDep,
+    _admin: RequireAdminDep,
+) -> SuccessResponse[NotificationConfigResponse]:
+    """
+    Partially update the Slack/Teams notification settings. Admin-only.
+
+    Only fields actually present in the request body are applied.
+    """
+    config = await update_notification_config(
+        db, payload.model_dump(exclude_unset=True)
+    )
+    return SuccessResponse(
+        message="Notification config updated",
+        data=NotificationConfigResponse.model_validate(config),
     )

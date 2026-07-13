@@ -40,6 +40,16 @@ from app.models import (
     TaskStatus,
     TaskType,
 )
+from app.services.notification_service import (
+    HttpNotificationSender,
+    NotificationSender,
+    notify_evaluation_arrived,
+)
+
+# Local default sender (ticket 13) — mirrors the same pattern used for
+# `EventBus` defaults elsewhere: a real implementation by default,
+# swappable per call for tests.
+_DEFAULT_NOTIFICATION_SENDER = HttpNotificationSender()
 
 # `Task.blocked_by` is a self-referential many-to-many relationship
 # (secondary="task_dependency"); its declarative `lazy="selectin"` mapper
@@ -140,6 +150,7 @@ async def create_task(
     title: str,
     description: str | None,
     demand_source: DemandSource | None = None,
+    notification_sender: NotificationSender = _DEFAULT_NOTIFICATION_SENDER,
 ) -> Task:
     """
     Create a task with the minimal human-supplied fields.
@@ -155,6 +166,10 @@ async def create_task(
         demand_source: Explicit demand source (e.g. `AGENTE_PO` for the
             Agente PO MCP persona, ticket 09). `None` (the REST endpoint's
             behavior, unchanged) leaves it to the model's `PO` default.
+        notification_sender: Slack/Teams delivery mechanism (ticket 13)
+            for the "arrived for evaluation" notification — every new
+            task starts in `TRIAGEM`, which is exactly that. Defaults to
+            a real HTTP sender, swappable in tests.
 
     Returns:
         Task: The newly created, persisted task.
@@ -171,6 +186,11 @@ async def create_task(
     db.add(task)
     await db.commit()
     await db.refresh(task)
+
+    # Fire only after a successful commit — never for a task that didn't
+    # actually persist. A delivery failure is swallowed internally.
+    await notify_evaluation_arrived(db, task, "Triagem", notification_sender)
+
     return task
 
 

@@ -119,3 +119,33 @@ class AgentTokenCreateResponse(AgentTokenResponse):
     """
 
     token: str
+
+
+class NotificationConfigResponse(BaseModel):
+    """The singleton Slack/Teams notification settings row (ticket 13)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    webhook_url: str | None
+    webhook_enabled: bool
+    queue_low_threshold: int | None
+    network_egress_enabled: bool
+
+
+class NotificationConfigUpdateRequest(BaseModel):
+    """
+    Partial update of the notification settings.
+
+    `webhook_url`/`queue_low_threshold` are themselves nullable (an
+    Admin can deliberately clear either), so only fields actually
+    present in the request body are applied — see
+    `model_dump(exclude_unset=True)` at the call site, mirroring
+    `TaskUpdateRequest`'s existing convention.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    webhook_url: str | None = None
+    webhook_enabled: bool | None = None
+    queue_low_threshold: int | None = None
+    network_egress_enabled: bool | None = None

@@ -19,6 +19,10 @@ from app.core.security import InvalidTokenError, TokenType, decode_token
 from app.db import DbSessionDep
 from app.models import Actor, ActorRole
 from app.services.event_bus import EventBus
+from app.services.notification_service import (
+    HttpNotificationSender,
+    NotificationSender,
+)
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -117,3 +121,23 @@ def get_event_bus(request: Request) -> EventBus:
 
 
 EventBusDep = Annotated[EventBus, Depends(get_event_bus)]
+
+
+def get_notification_sender() -> NotificationSender:
+    """
+    Resolve the Slack/Teams notification sender (ticket 13).
+
+    A real `HttpNotificationSender` is fully stateless (each call opens
+    its own `httpx.AsyncClient`), so — unlike `EventBusDep` — this
+    doesn't need `app.state`; it's overridden directly in tests via
+    `app.dependency_overrides`, mirroring the same pattern.
+
+    Returns:
+        NotificationSender: A real HTTP-based sender.
+    """
+    return HttpNotificationSender()
+
+
+NotificationSenderDep = Annotated[
+    NotificationSender, Depends(get_notification_sender)
+]

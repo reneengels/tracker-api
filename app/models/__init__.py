@@ -12,6 +12,7 @@ from .agent_token import AgentToken
 from .code_artifact import CodeArtifact, CodeArtifactKind
 from .comment import Comment
 from .label import Label
+from .notification_config import NotificationConfig
 from .status_transition import StatusTransition
 from .task import (
     TASK_STATUS_LABELS_PT,
@@ -37,6 +38,7 @@ __all__ = [
     "CodeArtifactKind",
     "Comment",
     "Label",
+    "NotificationConfig",
     "StatusTransition",
     "Task",
     "TaskActor",

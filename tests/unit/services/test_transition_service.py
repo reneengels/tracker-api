@@ -25,6 +25,7 @@ from app.models import (
     ActorRole,
     ActorType,
     Comment,
+    NotificationConfig,
     ReworkOriginStage,
     StatusTransition,
     Task,
@@ -698,3 +699,156 @@ class TestAgentGateBarrier:
         )
 
         assert updated.status == TaskStatus.REVIEW_HUMANO
+
+
+class FakeNotificationSender:
+    """Records every attempted delivery instead of hitting real network."""
+
+    def __init__(self) -> None:
+        """Start with an empty call log."""
+        self.calls: list[tuple[str, dict]] = []
+
+    async def send(self, url: str, payload: dict) -> None:
+        """Record the attempted delivery instead of making a real call."""
+        self.calls.append((url, payload))
+
+
+async def _seed_notification_config(
+    db: AsyncSession,
+    *,
+    webhook_enabled: bool = True,
+    queue_low_threshold: int | None = None,
+    network_egress_enabled: bool = True,
+) -> None:
+    db.add(
+        NotificationConfig(
+            id=1,
+            webhook_url="https://hooks.example.com/webhook",
+            webhook_enabled=webhook_enabled,
+            queue_low_threshold=queue_low_threshold,
+            network_egress_enabled=network_egress_enabled,
+        )
+    )
+    await db.commit()
+
+
+class TestNotificationWiring:
+    """Ticket 13: real delivery from TransitionService's actual call sites."""
+
+    async def test_rework_transition_notifies(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Review Humano/QA -> Rework fires notify_rework for real."""
+        await _seed_notification_config(db_session)
+        task = await _seed_task(db_session, status=TaskStatus.REVIEW_HUMANO)
+        actor = await _seed_actor(db_session)
+        sender = FakeNotificationSender()
+
+        await TransitionService.transition(
+            db_session,
+            task,
+            TaskStatus.REWORK,
+            actor.id,
+            reason="faltou tratamento de erro",
+            notification_sender=sender,
+        )
+
+        assert len(sender.calls) == 1
+        assert "Rework" in sender.calls[0][1]["text"]
+
+    @pytest.mark.parametrize(
+        "to_status", [TaskStatus.REVIEW_HUMANO, TaskStatus.QA]
+    )
+    async def test_evaluation_arrival_notifies(
+        self, db_session: AsyncSession, to_status: TaskStatus
+    ) -> None:
+        """Arriving at Review Humano or QA fires notify_evaluation_arrived."""
+        await _seed_notification_config(db_session)
+        origin = (
+            TaskStatus.REVIEW_AGENTICO
+            if to_status == TaskStatus.REVIEW_HUMANO
+            else TaskStatus.REVIEW_HUMANO
+        )
+        task = await _seed_task(db_session, status=origin)
+        actor = await _seed_actor(db_session)
+        sender = FakeNotificationSender()
+
+        await TransitionService.transition(
+            db_session, task, to_status, actor.id, notification_sender=sender
+        )
+
+        assert len(sender.calls) == 1
+
+    async def test_queue_low_notifies_only_on_the_actual_crossing(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Two Fila tasks, threshold=2: the first departure crosses
+        below (2 -> 1) and notifies; a second departure (1 -> 0, already
+        below) must NOT notify again."""
+        await _seed_notification_config(db_session, queue_low_threshold=2)
+        first = await _seed_task(
+            db_session, status=TaskStatus.FILA, task_key="FAC-1"
+        )
+        second = await _seed_task(
+            db_session, status=TaskStatus.FILA, task_key="FAC-2"
+        )
+        actor = await _seed_actor(db_session)
+        sender = FakeNotificationSender()
+
+        await TransitionService.transition(
+            db_session,
+            first,
+            TaskStatus.EM_PROGRESSO,
+            actor.id,
+            notification_sender=sender,
+        )
+        assert len(sender.calls) == 1
+        assert "1/2" in sender.calls[0][1]["text"]
+
+        await TransitionService.transition(
+            db_session,
+            second,
+            TaskStatus.EM_PROGRESSO,
+            actor.id,
+            notification_sender=sender,
+        )
+        assert len(sender.calls) == 1  # unchanged — no repeat spam
+
+    async def test_air_gapped_toggle_suppresses_every_trigger(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The hard kill switch suppresses Rework, evaluation-arrival,
+        AND queue-low notifications alike — checked first, unconditionally."""
+        await _seed_notification_config(
+            db_session, queue_low_threshold=5, network_egress_enabled=False
+        )
+        task = await _seed_task(db_session, status=TaskStatus.REVIEW_HUMANO)
+        actor = await _seed_actor(db_session)
+        sender = FakeNotificationSender()
+
+        await TransitionService.transition(
+            db_session,
+            task,
+            TaskStatus.REWORK,
+            actor.id,
+            notification_sender=sender,
+        )
+
+        assert sender.calls == []
+
+    async def test_claim_from_fila_also_checks_queue_low_crossing(
+        self, db_session: AsyncSession
+    ) -> None:
+        """`claim()` depletes Fila too (ticket 07) — it must apply the
+        same crossing check as `transition()`, not silently skip it."""
+        await _seed_notification_config(db_session, queue_low_threshold=1)
+        task = await _seed_task(db_session, status=TaskStatus.FILA)
+        agent = await _seed_agent_actor(db_session)
+        sender = FakeNotificationSender()
+
+        await TransitionService.claim(
+            db_session, task.id, agent.id, notification_sender=sender
+        )
+
+        assert len(sender.calls) == 1
+        assert "0/1" in sender.calls[0][1]["text"]
