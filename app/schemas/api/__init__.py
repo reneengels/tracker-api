@@ -13,6 +13,8 @@ from .health import HealthResponse
 from .task import (
     ActorLite,
     TaskCreateRequest,
+    TaskDependencyCreateRequest,
+    TaskLite,
     TaskResponse,
     TaskTransitionRequest,
 )
@@ -27,6 +29,8 @@ __all__ = [
     "ActorResponse",
     "ActorLite",
     "TaskCreateRequest",
+    "TaskDependencyCreateRequest",
+    "TaskLite",
     "TaskTransitionRequest",
     "TaskResponse",
 ]

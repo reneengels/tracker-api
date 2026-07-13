@@ -21,6 +21,7 @@ from .task import (
     TaskType,
 )
 from .task_actor import TaskActor
+from .task_dependency import TaskDependency
 from .workflow_config import WorkflowConfig
 
 __all__ = [
@@ -31,6 +32,7 @@ __all__ = [
     "StatusTransition",
     "Task",
     "TaskActor",
+    "TaskDependency",
     "TaskStatus",
     "TaskPriority",
     "TaskType",

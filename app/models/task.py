@@ -178,3 +178,12 @@ class Task(Base):
         viewonly=True,
         order_by="TaskActor.added_at",
     )
+    blocked_by: Mapped[list["Task"]] = relationship(  # noqa: UP037
+        "Task",
+        secondary="task_dependency",
+        primaryjoin="Task.id==TaskDependency.task_id",
+        secondaryjoin="Task.id==TaskDependency.depends_on_task_id",
+        lazy="selectin",
+        viewonly=True,
+        order_by="TaskDependency.created_at",
+    )
