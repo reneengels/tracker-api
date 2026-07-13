@@ -9,6 +9,8 @@ Copyright (c) 2025 Factory. All rights reserved.
 
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+import hashlib
+import secrets
 from typing import Any
 
 import bcrypt
@@ -57,6 +59,37 @@ def verify_password(password: str, password_hash: str) -> bool:
     return bcrypt.checkpw(
         password.encode("utf-8"), password_hash.encode("utf-8")
     )
+
+
+def generate_agent_token() -> str:
+    """
+    Generate a new opaque, high-entropy agent service token.
+
+    Returns:
+        str: A URL-safe random token, shown to the caller once (only the
+        hash is persisted — see `hash_agent_token`).
+    """
+    return secrets.token_urlsafe(32)
+
+
+def hash_agent_token(token: str) -> str:
+    """
+    Hash an opaque agent token for storage/lookup.
+
+    Uses SHA-256, not bcrypt: this is a lookup-by-hash credential (like an
+    API key) verified by an indexed equality query on `AgentToken.token_hash`,
+    not a slow per-attempt password comparison — the token itself already
+    carries enough entropy (`generate_agent_token`) that a fast hash is
+    appropriate and lets the server look it up directly instead of
+    comparing against every stored hash.
+
+    Args:
+        token: The plaintext opaque token presented by the agent.
+
+    Returns:
+        str: Hex-encoded SHA-256 digest.
+    """
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _create_token(
