@@ -63,7 +63,7 @@ _APPEND_ONLY_FUNCTION = DDL(
     RETURNS TRIGGER AS $$
     BEGIN
         RAISE EXCEPTION
-            'status_transition is append-only: % not allowed', TG_OP;
+            'status_transition is append-only: %% not allowed', TG_OP;
     END;
     $$ LANGUAGE plpgsql
     """

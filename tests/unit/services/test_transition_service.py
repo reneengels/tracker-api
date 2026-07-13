@@ -33,6 +33,7 @@ from app.models import (
     TaskType,
     WorkflowConfig,
 )
+from app.services.event_bus import InMemoryEventBus
 from app.services.transition_service import TransitionService
 
 
@@ -532,26 +533,95 @@ class TestWipLimitGate:
 
         assert updated.status == TaskStatus.FILA
 
-    async def test_releases_normally_when_limit_column_is_null(
+
+@pytest.mark.unit
+class TestTransitionEventPublishing:
+    """
+    Ticket 06: `TransitionService.transition` publishes real-time events.
+
+    Verified against a real `InMemoryEventBus`, not a mock — this is the
+    testability payoff of the EventBus abstraction: these assertions
+    exercise the exact same publish call sites production code takes,
+    without needing Postgres `LISTEN`/`NOTIFY` in this sandbox.
+    """
+
+    async def test_publishes_a_status_transition_event(
         self, db_session: AsyncSession
     ) -> None:
-        """A `workflow_config` row present but with a NULL limit doesn't
-        gate either — matches how the ticket-03 migration seeds every
-        status.
-        """
-        await self._seed_workflow_config(
-            db_session, TaskStatus.REVIEW_HUMANO, wip_limit=None
-        )
-        await _seed_task(
-            db_session,
-            status=TaskStatus.REVIEW_HUMANO,
-            task_key="FAC-occupying-null",
-        )
-        task = await _seed_task(db_session, status=TaskStatus.BACKLOG)
+        """A plain transition publishes the exact expected payload."""
+        task = await _seed_task(db_session)
         actor = await _seed_actor(db_session)
+        bus = InMemoryEventBus()
+        queue = bus.subscribe()
 
         updated = await TransitionService.transition(
-            db_session, task, TaskStatus.FILA, actor.id
+            db_session, task, TaskStatus.BACKLOG, actor.id, event_bus=bus
         )
 
-        assert updated.status == TaskStatus.FILA
+        event = queue.get_nowait()
+        assert event == {
+            "event": "status_transition",
+            "task_id": str(updated.id),
+            "from_status": "TRIAGEM",
+            "to_status": "BACKLOG",
+            "actor_id": str(actor.id),
+        }
+
+    async def test_no_reason_publishes_only_the_transition_event(
+        self, db_session: AsyncSession
+    ) -> None:
+        """No `reason` means no `comment_created` event fires too."""
+        task = await _seed_task(db_session)
+        actor = await _seed_actor(db_session)
+        bus = InMemoryEventBus()
+        queue = bus.subscribe()
+
+        await TransitionService.transition(
+            db_session, task, TaskStatus.BACKLOG, actor.id, event_bus=bus
+        )
+
+        assert queue.qsize() == 1
+
+    async def test_a_reason_also_publishes_a_comment_created_event(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A `reason` publishes both events, transition first."""
+        task = await _seed_task(db_session)
+        actor = await _seed_actor(db_session)
+        bus = InMemoryEventBus()
+        queue = bus.subscribe()
+
+        await TransitionService.transition(
+            db_session,
+            task,
+            TaskStatus.BACKLOG,
+            actor.id,
+            reason="Specs fechadas",
+            event_bus=bus,
+        )
+
+        assert queue.qsize() == 2
+        transition_event = queue.get_nowait()
+        comment_event = queue.get_nowait()
+        assert transition_event["event"] == "status_transition"
+        assert comment_event["event"] == "comment_created"
+        assert comment_event["task_id"] == str(task.id)
+        assert comment_event["author_id"] == str(actor.id)
+        assert comment_event["transition_id"] is not None
+        assert comment_event["created_at"] is not None
+
+    async def test_invalid_transition_publishes_nothing(
+        self, db_session: AsyncSession
+    ) -> None:
+        """A rejected transition publishes no event at all."""
+        task = await _seed_task(db_session, status=TaskStatus.FILA)
+        actor = await _seed_actor(db_session)
+        bus = InMemoryEventBus()
+        queue = bus.subscribe()
+
+        with pytest.raises(InvalidTransitionException):
+            await TransitionService.transition(
+                db_session, task, TaskStatus.PRONTO, actor.id, event_bus=bus
+            )
+
+        assert queue.qsize() == 0

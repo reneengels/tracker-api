@@ -80,7 +80,7 @@ def upgrade() -> None:
     # gates anything until an Admin sets a real value in ticket 12).
     workflow_config_table = sa.table(
         "workflow_config",
-        sa.column("status", sa.String()),
+        sa.column("status", task_status_enum),
         sa.column("wip_limit", sa.Integer()),
     )
     op.bulk_insert(

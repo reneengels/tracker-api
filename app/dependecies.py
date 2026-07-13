@@ -10,7 +10,7 @@ Copyright (c) 2025 Factory. All rights reserved.
 from typing import Annotated
 import uuid
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 
@@ -18,6 +18,7 @@ from app.core import UnauthorizedException
 from app.core.security import InvalidTokenError, TokenType, decode_token
 from app.db import DbSessionDep
 from app.models import Actor
+from app.services.event_bus import EventBus
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -68,3 +69,23 @@ async def get_current_actor(
 
 
 CurrentActorDep = Annotated[Actor, Depends(get_current_actor)]
+
+
+def get_event_bus(request: Request) -> EventBus:
+    """
+    Resolve the app-wide event bus for real-time fan-out (ticket 06).
+
+    Set once in `app.main`'s lifespan (a `PostgresEventBus`, or an
+    `InMemoryEventBus` fallback if Postgres isn't reachable at startup)
+    and overridden in tests via `app.dependency_overrides`.
+
+    Args:
+        request: The current request, used only to reach `app.state`.
+
+    Returns:
+        EventBus: The app-wide event bus instance.
+    """
+    return request.app.state.event_bus
+
+
+EventBusDep = Annotated[EventBus, Depends(get_event_bus)]

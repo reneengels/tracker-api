@@ -7,6 +7,7 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
+from datetime import UTC, datetime
 import uuid
 
 from sqlalchemy import func, select
@@ -24,6 +25,13 @@ from app.models import (
     TaskType,
     WorkflowConfig,
 )
+from app.services.event_bus import EventBus, InMemoryEventBus
+
+# Shared no-op-in-practice default for callers that don't care about
+# real-time fan-out (most existing tests) — no one subscribes to this
+# instance, so it's inert. Callers that DO care (the router, and
+# ticket-06 tests asserting on published events) pass their own bus.
+_DEFAULT_EVENT_BUS = InMemoryEventBus()
 
 # The full legal transition graph for the 10-status Scrumban flow
 # (docs/02-workflow-scrumban.md §3). Ticket 02 implemented graph validation
@@ -184,6 +192,7 @@ class TransitionService:
         to_status: TaskStatus,
         actor_id: uuid.UUID,
         reason: str | None = None,
+        event_bus: EventBus = _DEFAULT_EVENT_BUS,
     ) -> Task:
         """
         Move a task to a new status, recording the transition and applying
@@ -203,6 +212,10 @@ class TransitionService:
                 text is ALSO written to `task.last_return_reason` (one
                 input, two writes for that one case; the `Comment` write
                 itself only ever happens once per transition).
+            event_bus: Real-time fan-out sink (ticket 06). Publishes a
+                `status_transition` event always, and a `comment_created`
+                event too when `reason` is given. Defaults to a shared,
+                unsubscribed instance for callers that don't care.
 
         Returns:
             Task: The task with its updated status and any automation
@@ -236,10 +249,22 @@ class TransitionService:
                 reason=reason,
             )
         )
+        # Explicit flush before adding the (possibly) FK-linked Comment:
+        # SQLAlchemy's unit-of-work only orders inserts by dependency
+        # when an ORM `relationship()` connects the two pending objects;
+        # `Comment.transition_id` is a bare id match, not a navigated
+        # relationship, so without this the two inserts can flush in
+        # registration order and Postgres (unlike SQLite's default
+        # unenforced FK checking) rejects the Comment row outright when
+        # its own StatusTransition hasn't landed yet.
+        await db.flush()
 
+        comment_id: uuid.UUID | None = None
         if reason:
+            comment_id = uuid.uuid4()
             db.add(
                 Comment(
+                    id=comment_id,
                     task_id=task.id,
                     author_id=actor_id,
                     body=reason,
@@ -260,6 +285,29 @@ class TransitionService:
                 task.last_return_reason = reason
 
         task.status = to_status
+
+        await event_bus.publish(
+            db,
+            {
+                "event": "status_transition",
+                "task_id": str(task.id),
+                "from_status": from_status.value,
+                "to_status": to_status.value,
+                "actor_id": str(actor_id),
+            },
+        )
+        if comment_id is not None:
+            await event_bus.publish(
+                db,
+                {
+                    "event": "comment_created",
+                    "task_id": str(task.id),
+                    "comment_id": str(comment_id),
+                    "author_id": str(actor_id),
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "transition_id": str(transition_id),
+                },
+            )
 
         await db.commit()
         await db.refresh(task)
