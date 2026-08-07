@@ -26,6 +26,14 @@ COPY --from=builder /code/.venv /code/.venv
 # Copy application code
 COPY ./app ./app
 COPY ./main.py ./
+COPY ./mcp_main.py ./
+
+# Ticket 14: migrations weren't part of the runtime image at all — Alembic
+# could only ever be run from a host checkout. Needed so `alembic upgrade
+# head` can run automatically as part of deploy (see the `migrate` service
+# in docker-compose.yml), not just manually by a developer.
+COPY ./migrations ./migrations
+COPY ./alembic.ini ./alembic.ini
 
 # Set default environment variables
 ENV HOST=0.0.0.0

@@ -47,6 +47,9 @@ build/
 .env
 .env.local
 
+# Ticket 14: deploy/scripts/backup.sh's default output dir
+backups/
+
 # OS
 .DS_Store
 Thumbs.db

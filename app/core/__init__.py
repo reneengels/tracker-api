@@ -9,8 +9,12 @@ Copyright (c) 2025 Factory. All rights reserved.
 
 from .exceptions import (
     APIException,
+    AgentGateForbiddenException,
     ForbiddenException,
+    InvalidTransitionException,
     NotFoundException,
+    OptimisticLockException,
+    TaskAlreadyClaimedException,
     UnauthorizedException,
     ValidationException,
     api_exception_handler,
@@ -27,6 +31,10 @@ __all__ = [
     "ValidationException",
     "UnauthorizedException",
     "ForbiddenException",
+    "InvalidTransitionException",
+    "OptimisticLockException",
+    "TaskAlreadyClaimedException",
+    "AgentGateForbiddenException",
     "api_exception_handler",
     "validation_exception_handler",
     "general_exception_handler",

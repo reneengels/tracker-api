@@ -22,7 +22,14 @@ from .core import (
     setup_logging,
     validation_exception_handler,
 )
-from .routers import auth_router, health_router
+from .routers import (
+    admin_router,
+    auth_router,
+    health_router,
+    task_router,
+    ws_router,
+)
+from .services.event_bus import InMemoryEventBus, PostgresEventBus
 
 logger = get_logger(__name__)
 
@@ -41,8 +48,32 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info(f"Starting {settings.APP_NAME!s} v{settings.APP_VERSION!s}")
     logger.info(f"Debug mode: {settings.DEBUG!s}")
-    yield
-    logger.info("Shutting down...")
+
+    # Real-time fan-out (ticket 06): Postgres LISTEN/NOTIFY in production,
+    # with a same-process fallback if Postgres isn't reachable at startup
+    # (e.g. local dev without Docker running yet) — degraded (no fan-out
+    # across replicas) but keeps the app booting instead of crashing.
+    event_bus = PostgresEventBus(settings.effective_listen_database_url)
+    try:
+        await event_bus.start()
+        logger.info("Event bus: connected to Postgres LISTEN/NOTIFY")
+    except Exception as exc:  # deliberate best-effort fallback boundary
+        # any connection-establishment failure (DNS,
+        # refused, timeout, auth) should degrade gracefully, not crash
+        # app startup — this is intentionally broad, not a swallowed bug.
+        logger.warning(
+            f"Event bus: Postgres unreachable ({exc!s}), "
+            "falling back to in-memory (single-process) event bus"
+        )
+        event_bus = InMemoryEventBus()
+    app.state.event_bus = event_bus
+
+    try:
+        yield
+    finally:
+        if isinstance(event_bus, PostgresEventBus):
+            await event_bus.stop()
+        logger.info("Shutting down...")
 
 
 app = FastAPI(
@@ -51,6 +82,13 @@ app = FastAPI(
     debug=settings.DEBUG,
     lifespan=lifespan,
 )
+
+# Sane default so `EventBusDep` resolves even for test clients that build
+# requests against `app` without running the ASGI lifespan protocol (e.g.
+# `httpx.AsyncClient` + `ASGITransport` doesn't trigger it, unlike
+# `TestClient`/a real server) — `lifespan()` replaces this with a real
+# `PostgresEventBus` (or keeps this fallback) whenever it does run.
+app.state.event_bus = InMemoryEventBus()
 
 # CORS Middleware
 app.add_middleware(
@@ -69,6 +107,9 @@ app.add_exception_handler(Exception, general_exception_handler)
 # Include routers
 app.include_router(health_router)
 app.include_router(auth_router)
+app.include_router(task_router)
+app.include_router(admin_router)
+app.include_router(ws_router)
 
 
 @app.get("/")
