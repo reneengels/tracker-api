@@ -7,6 +7,18 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
-from .session import Base, DbSessionDep, engine, get_db_session
+from .session import (
+    Base,
+    DbSessionDep,
+    async_session_factory,
+    engine,
+    get_db_session,
+)
 
-__all__ = ["Base", "DbSessionDep", "engine", "get_db_session"]
+__all__ = [
+    "Base",
+    "DbSessionDep",
+    "async_session_factory",
+    "engine",
+    "get_db_session",
+]

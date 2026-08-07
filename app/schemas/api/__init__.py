@@ -7,6 +7,7 @@ Author: Rene Engels
 Copyright (c) 2025 Factory. All rights reserved.
 """
 
+from .auth import ActorResponse, LoginRequest, TokenResponse
 from .base import ErrorResponse, PaginatedResponse, SuccessResponse
 from .health import HealthResponse
 
@@ -15,4 +16,7 @@ __all__ = [
     "SuccessResponse",
     "ErrorResponse",
     "PaginatedResponse",
+    "LoginRequest",
+    "TokenResponse",
+    "ActorResponse",
 ]
