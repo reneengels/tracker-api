@@ -1,0 +1,83 @@
+version: '3.8'
+
+# Shared build recipe for every service running the tracker-api image.
+# The future `mcp` service (ticket 07) reuses this same anchor and only
+# overrides `command`/`entrypoint`, so no refactor is needed to add it.
+x-app-build: &app-build
+  build:
+    context: .
+    dockerfile: Dockerfile
+
+services:
+  api:
+    <<: *app-build
+    container_name: tracker-api
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_NAME=${APP_NAME:-tracker-api}
+      - APP_VERSION=${APP_VERSION:-1.0.0}
+      - DEBUG=${DEBUG:-False}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - HOST=0.0.0.0
+      - PORT=8000
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-tracker}:${POSTGRES_PASSWORD:-tracker}@db:5432/${POSTGRES_DB:-tracker}
+    env_file:
+      - .env
+    volumes:
+      # Mount for development (hot reload)
+      - ./app:/code/app
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - tracker-network
+
+  # Placeholder for ticket 07: same image as `api`, different entrypoint.
+  # Uncomment and adjust `command` once the MCP entrypoint exists.
+  # mcp:
+  #   <<: *app-build
+  #   container_name: tracker-mcp
+  #   command: ["/code/.venv/bin/python", "mcp_main.py"]
+  #   environment:
+  #     - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-tracker}:${POSTGRES_PASSWORD:-tracker}@db:5432/${POSTGRES_DB:-tracker}
+  #   env_file:
+  #     - .env
+  #   depends_on:
+  #     db:
+  #       condition: service_healthy
+  #   restart: unless-stopped
+  #   networks:
+  #     - tracker-network
+
+  db:
+    image: postgres:16-alpine
+    container_name: tracker-db
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-tracker}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-tracker}
+      - POSTGRES_DB=${POSTGRES_DB:-tracker}
+    ports:
+      - "5432:5432"
+    volumes:
+      - tracker-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-tracker} -d ${POSTGRES_DB:-tracker}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - tracker-network
+
+volumes:
+  tracker-db-data:
+
+networks:
+  tracker-network:
+    driver: bridge
